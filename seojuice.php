@@ -1,104 +1,651 @@
 <?php
 /*
 Plugin Name: SEOJuice
-Description: SEOJuice is a simple, GDPR-compliant, privacy-focused automated on-page SEO optimization tool.
+Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 1.0.0
+Version: 2.0.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
-Requires PHP: 7.2
+Requires PHP: 7.4
 */
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '1.0.0';
+const SEOJUICE_PLUGIN_VERSION = '2.0.0';
+const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
+const SEOJUICE_CACHE_TTL = 21600;
+const SEOJUICE_MODE_SSR = 'ssr';
+const SEOJUICE_MODE_SNIPPET = 'snippet';
 
-/**
- * Enqueue the SEOJuice script in the footer
- */
-function seojuice_enqueue_script() {
+register_activation_hook(__FILE__, 'seojuice_activate');
+
+function seojuice_activate(): void {
+    if (get_option('seojuice_mode') === false) {
+        add_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    }
+}
+
+function seojuice_init(): void {
+    $mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    
+    add_action('wp_enqueue_scripts', 'seojuice_enqueue_tracking_script');
+    
+    if ($mode === SEOJUICE_MODE_SSR) {
+        add_action('template_redirect', 'seojuice_start_output_buffer', 1);
+    }
+}
+add_action('init', 'seojuice_init');
+
+function seojuice_enqueue_tracking_script(): void {
     wp_enqueue_script(
-        'seojuice-script', 
-        'https://cdn.seojuice.io/suggestions.v1.js', 
-        array(), 
+        'seojuice-script',
+        'https://cdn.seojuice.io/suggestions.v1.js',
+        array(),
         SEOJUICE_PLUGIN_VERSION,
         array('strategy' => 'defer')
     );
+    
+    add_filter('rocket_minify_excluded_external_js', 'seojuice_exclude_from_optimizers');
+    add_filter('sgo_javascript_combine_excluded_external_paths', 'seojuice_exclude_from_optimizers');
+    add_filter('litespeed_optimize_js_excludes', 'seojuice_exclude_from_optimizers');
+    add_filter('wphb_minify_resource', 'seojuice_exclude_from_wphb', 10, 4);
+    add_filter('wphb_combine_resource', 'seojuice_exclude_from_wphb', 10, 4);
+    add_filter('op3_script_is_allowed_in_blank_template', 'seojuice_allow_script', 10, 2);
 }
 
-add_action('wp_enqueue_scripts', 'seojuice_enqueue_script'); 
-
-/**
- * Exclude SEOJuice from WP Rocket minification.
- *
- * @param array $excluded The excluded hostnames.
- * @return array
- */
-function seojuice_exclude_from_wp_rocket_minify($excluded) {
+function seojuice_exclude_from_optimizers(array $excluded): array {
     $excluded[] = 'cdn.seojuice.io';
     return $excluded;
 }
 
-add_filter('rocket_minify_excluded_external_js', 'seojuice_exclude_from_wp_rocket_minify');
-
-/**
- * Exclude SEOJuice from SG Optimizer minification.
- *
- * @param array $excluded The excluded hostnames.
- * @return array
- */
-function seojuice_exclude_from_sg_optimizer_minify($excluded) {
-    $excluded[] = 'cdn.seojuice.io';
-    return $excluded;
-}
-
-add_filter('sgo_javascript_combine_excluded_external_paths', 'seojuice_exclude_from_sg_optimizer_minify');
-
-/**
- * Exclude SEOJuice from Hummingbird.
- *
- * @param bool   $minify Whether to minify the resource.
- * @param string $handle The resource handle.
- * @param string $type   The resource type.
- * @param string $url    The resource URL.
- * @return bool
- */
-function seojuice_exclude_from_wphb($minify, $handle, $type, $url) {
+function seojuice_exclude_from_wphb(bool $minify, string $handle, string $type, string $url): bool {
     if ('seojuice-script' === $handle) {
         $minify = false;
     }
     return $minify;
 }
 
-add_filter('wphb_minify_resource', 'seojuice_exclude_from_wphb', 10, 4);
-add_filter('wphb_combine_resource', 'seojuice_exclude_from_wphb', 10, 4);
-
-/**
- * Exclude SEOJuice from LiteSpeed.
- *
- * @param array $excluded Excluded scripts.
- * @return array
- */
-function seojuice_exclude_from_litespeed($excluded) {
-    $excluded[] = 'cdn.seojuice.io';
-    return $excluded;
-}
-
-add_filter('litespeed_optimize_js_excludes', 'seojuice_exclude_from_litespeed');
-
-/**
- * Whitelist SEOJuice script for OptimizePress.
- *
- * @param bool   $allowed Whether the script is allowed.
- * @param string $handle  The resource handle.
- * @return bool
- */
-function seojuice_allow_script($allowed, $handle) {
+function seojuice_allow_script(bool $allowed, string $handle): bool {
     if ($handle === 'seojuice-script') {
         return true;
     }
     return $allowed;
 }
 
-add_filter('op3_script_is_allowed_in_blank_template', 'seojuice_allow_script', 10, 2);
+function seojuice_start_output_buffer(): void {
+    if (is_admin() || wp_doing_ajax() || defined('REST_REQUEST') || is_feed()) {
+        return;
+    }
+    
+    if (current_user_can('edit_posts')) {
+        return;
+    }
+    
+    if (apply_filters('seojuice_skip_transformation', false)) {
+        return;
+    }
+    
+    ob_start('seojuice_transform_html');
+}
+
+function seojuice_transform_html(string $html): string {
+    if (empty($html) || !seojuice_is_html_response()) {
+        return $html;
+    }
+    
+    $current_url = seojuice_get_current_url();
+    
+    $bypass_cache = false;
+    if (isset($_GET['seojuice_refresh'])) {
+        $refresh_value = sanitize_text_field(wp_unslash($_GET['seojuice_refresh']));
+        $bypass_cache = $refresh_value === '1';
+    }
+    
+    $api_data = null;
+    if (!$bypass_cache) {
+        $api_data = seojuice_get_cached_api_data($current_url);
+    }
+    
+    if (!$api_data) {
+        $api_data = seojuice_fetch_api_data($current_url);
+        
+        if (!$api_data || !seojuice_validate_api_response($api_data)) {
+            header('X-SEOJuice-Cache: MISS-NO-DATA');
+            return $html;
+        }
+        
+        seojuice_cache_api_data($current_url, $api_data);
+        header('X-SEOJuice-Cache: MISS');
+    } else {
+        header('X-SEOJuice-Cache: HIT');
+    }
+    
+    $html = seojuice_inject_meta_tags($html, $api_data);
+    $html = seojuice_transform_images($html, $api_data);
+    $html = seojuice_inject_internal_links($html, $api_data);
+    $html = seojuice_add_ssr_flag($html);
+    
+    $html = apply_filters('seojuice_transformed_html', $html, $api_data);
+    
+    return $html;
+}
+
+function seojuice_get_current_url(): string {
+    $protocol = is_ssl() ? 'https://' : 'http://';
+    $host = isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : '';
+    $request_uri = isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '';
+    $path = strtok($request_uri, '?');
+    return $protocol . $host . $path;
+}
+
+function seojuice_is_html_response(): bool {
+    $headers = headers_list();
+    foreach ($headers as $header) {
+        if (stripos($header, 'content-type') !== false && 
+            stripos($header, 'text/html') !== false) {
+            return true;
+        }
+    }
+    return true;
+}
+
+function seojuice_validate_api_response($data): bool {
+    if (!is_array($data)) {
+        return false;
+    }
+    
+    if (!empty($data['errors'])) {
+        return false;
+    }
+    
+    return true;
+}
+
+function seojuice_fetch_api_data(string $url): ?array {
+    $api_url = SEOJUICE_API_BASE . '/suggestions?url=' . urlencode($url);
+    
+    $timeout = apply_filters('seojuice_api_timeout', 5);
+    
+    $response = wp_remote_get($api_url, array(
+        'timeout' => $timeout,
+        'headers' => array(
+            'User-Agent' => 'SEOJuice-WordPress/' . SEOJUICE_PLUGIN_VERSION,
+            'X-WordPress-Plugin' => 'true'
+        )
+    ));
+    
+    if (is_wp_error($response)) {
+        seojuice_log_error('API request failed', array(
+            'url' => $url,
+            'error' => $response->get_error_message()
+        ));
+        return null;
+    }
+    
+    $status_code = wp_remote_retrieve_response_code($response);
+    if ($status_code !== 200) {
+        seojuice_log_error('API returned non-200 status', array(
+            'url' => $url,
+            'status' => $status_code
+        ));
+        return null;
+    }
+    
+    $body = wp_remote_retrieve_body($response);
+    $data = json_decode($body, true);
+    
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        seojuice_log_error('JSON parse error', array(
+            'url' => $url,
+            'error' => json_last_error_msg()
+        ));
+        return null;
+    }
+    
+    return $data;
+}
+
+function seojuice_log_error(string $message, array $context = array()): void {
+    if (defined('WP_DEBUG') && WP_DEBUG) {
+        error_log(sprintf(
+            'SEOJuice: %s - %s',
+            $message,
+            json_encode($context)
+        ));
+    }
+}
+
+function seojuice_get_cached_api_data(string $url): ?array {
+    $cache_key = 'seojuice_api_' . md5($url);
+    
+    $data = wp_cache_get($cache_key, 'seojuice');
+    if ($data !== false) {
+        return $data;
+    }
+    
+    $data = get_transient($cache_key);
+    if ($data !== false) {
+        $cache_ttl = apply_filters('seojuice_cache_ttl', SEOJUICE_CACHE_TTL);
+        wp_cache_set($cache_key, $data, 'seojuice', $cache_ttl);
+        return $data;
+    }
+    
+    return null;
+}
+
+function seojuice_cache_api_data(string $url, array $data): void {
+    $cache_key = 'seojuice_api_' . md5($url);
+    $cache_ttl = apply_filters('seojuice_cache_ttl', SEOJUICE_CACHE_TTL);
+    
+    wp_cache_set($cache_key, $data, 'seojuice', $cache_ttl);
+    set_transient($cache_key, $data, $cache_ttl);
+}
+
+function seojuice_clear_all_caches(): bool {
+    global $wpdb;
+    
+    $deleted = $wpdb->query(
+        $wpdb->prepare(
+            "DELETE FROM {$wpdb->options} 
+             WHERE option_name LIKE %s 
+             OR option_name LIKE %s",
+            '_transient_seojuice_api_%',
+            '_transient_timeout_seojuice_api_%'
+        )
+    );
+    
+    if (function_exists('wp_cache_flush_group')) {
+        wp_cache_flush_group('seojuice');
+    }
+    
+    return $deleted !== false;
+}
+
+function seojuice_inject_meta_tags(string $html, array $api_data): string {
+    if (isset($api_data['title']) && !empty($api_data['title'])) {
+        $new_title = '<title>' . esc_html($api_data['title']) . '</title>';
+        if (preg_match('/<title[^>]*>.*?<\/title>/is', $html)) {
+            $html = preg_replace('/<title[^>]*>.*?<\/title>/is', $new_title, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_title . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['meta_description']) && !empty($api_data['meta_description'])) {
+        $new_meta = '<meta name="description" content="' . esc_attr($api_data['meta_description']) . '">';
+        if (preg_match('/<meta\s+name=["\']description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+name=["\']description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['meta_keywords']) && !empty($api_data['meta_keywords'])) {
+        $new_meta = '<meta name="keywords" content="' . esc_attr($api_data['meta_keywords']) . '">';
+        if (preg_match('/<meta\s+name=["\']keywords["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+name=["\']keywords["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['og_title']) && !empty($api_data['og_title'])) {
+        $new_meta = '<meta property="og:title" content="' . esc_attr($api_data['og_title']) . '">';
+        if (preg_match('/<meta\s+property=["\']og:title["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+property=["\']og:title["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['og_description']) && !empty($api_data['og_description'])) {
+        $new_meta = '<meta property="og:description" content="' . esc_attr($api_data['og_description']) . '">';
+        if (preg_match('/<meta\s+property=["\']og:description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+property=["\']og:description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['og_url']) && !empty($api_data['og_url'])) {
+        $new_meta = '<meta property="og:url" content="' . esc_url($api_data['og_url']) . '">';
+        if (preg_match('/<meta\s+property=["\']og:url["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+property=["\']og:url["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['og_image']) && !empty($api_data['og_image'])) {
+        $new_meta = '<meta property="og:image" content="' . esc_url($api_data['og_image']) . '">';
+        if (preg_match('/<meta\s+property=["\']og:image["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $html)) {
+            $html = preg_replace('/<meta\s+property=["\']og:image["\']\s+content=["\'][^"\']*["\']\s*\/?>/i', $new_meta, $html, 1);
+        } else {
+            $html = preg_replace('/<\/head>/i', $new_meta . "\n</head>", $html, 1);
+        }
+    }
+    
+    if (isset($api_data['structured_data']) && !empty($api_data['structured_data']) && $api_data['structured_data'] !== 'null') {
+        $structured_data = json_decode($api_data['structured_data'], true);
+        if ($structured_data && json_last_error() === JSON_ERROR_NONE) {
+            $new_schema = '<script type="application/ld+json">' . 
+                         wp_json_encode($structured_data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . 
+                         '</script>';
+            if (preg_match('/<script\s+type=["\']application\/ld\+json["\']\s*>.*?<\/script>/is', $html)) {
+                $html = preg_replace('/<script\s+type=["\']application\/ld\+json["\']\s*>.*?<\/script>/is', $new_schema, $html, 1);
+            } else {
+                $html = preg_replace('/<\/head>/i', $new_schema . "\n</head>", $html, 1);
+            }
+        }
+    }
+    
+    return $html;
+}
+
+function seojuice_transform_images(string $html, array $api_data): string {
+    if (!isset($api_data['images']) || !is_array($api_data['images']) || empty($api_data['images'])) {
+        return $html;
+    }
+    
+    $image_map = array();
+    foreach ($api_data['images'] as $img) {
+        if (!is_array($img)) {
+            continue;
+        }
+        
+        if (!empty($img['url']) && !empty($img['alt_text'])) {
+            $normalized_url = seojuice_normalize_image_url($img['url']);
+            $image_map[$normalized_url] = $img['alt_text'];
+        }
+    }
+    
+    if (empty($image_map)) {
+        return $html;
+    }
+    
+    $html = preg_replace_callback(
+        '/<img([^>]+)>/i',
+        function($matches) use ($image_map) {
+            $img_tag = $matches[0];
+            $attributes = $matches[1];
+            
+            $src_patterns = array(
+                'src',
+                'data-src',
+                'data-lazy-src',
+                'data-original'
+            );
+            
+            $src = null;
+            foreach ($src_patterns as $pattern) {
+                if (preg_match('/' . $pattern . '=["\']([^"\']+)["\']/', $attributes, $src_match)) {
+                    $src = $src_match[1];
+                    break;
+                }
+            }
+            
+            if ($src) {
+                $normalized_src = seojuice_normalize_image_url($src);
+                
+                if (isset($image_map[$normalized_src])) {
+                    $existing_alt = '';
+                    if (preg_match('/alt=["\']([^"\']*)["\']/', $img_tag, $alt_match)) {
+                        $existing_alt = $alt_match[1];
+                    }
+                    
+                    if (empty($existing_alt) || mb_strlen($existing_alt) < 5) {
+                        $alt_text = esc_attr($image_map[$normalized_src]);
+                        
+                        if (preg_match('/alt=["\'][^"\']*["\']/', $img_tag)) {
+                            $img_tag = preg_replace('/alt=["\'][^"\']*["\']/', 'alt="' . $alt_text . '"', $img_tag);
+                        } else {
+                            $img_tag = str_replace('<img', '<img alt="' . $alt_text . '"', $img_tag);
+                        }
+                    }
+                }
+            }
+            
+            return $img_tag;
+        },
+        $html
+    );
+    
+    return $html;
+}
+
+function seojuice_normalize_image_url(string $url): string {
+    $url = strtok($url, '?');
+    $url = preg_replace('#^https?:#', '', $url);
+    return $url;
+}
+
+function seojuice_inject_internal_links(string $html, array $api_data): string {
+    if (!isset($api_data['suggestions']) || !is_array($api_data['suggestions']) || empty($api_data['suggestions'])) {
+        return $html;
+    }
+    
+    $content_area = seojuice_extract_content_area($html);
+    if (!$content_area) {
+        return $html;
+    }
+    
+    $suggestions = $api_data['suggestions'];
+    $is_asian = isset($api_data['isAsian']) && $api_data['isAsian'];
+    $custom_class = isset($api_data['custom_link_class']) && !empty($api_data['custom_link_class']) ? $api_data['custom_link_class'] : '';
+    
+    $replaced_keywords = array();
+    $processed_content = $content_area['content'];
+    
+    foreach ($suggestions as $link) {
+        if (!is_array($link) || empty($link['keyword']) || empty($link['url'])) {
+            continue;
+        }
+        
+        $keyword = $link['keyword'];
+        $url = $link['url'];
+        $keyword_lower = mb_strtolower($keyword, 'UTF-8');
+        
+        if (in_array($keyword_lower, $replaced_keywords)) {
+            continue;
+        }
+        
+        $escaped_keyword = preg_quote($keyword, '/');
+        
+        if ($is_asian) {
+            $pattern = '/(?<=[\p{Han}\p{Hiragana}\p{Katakana}]|^)' . $escaped_keyword . '(?=[\p{Han}\p{Hiragana}\p{Katakana}\.\!\?\)\]\/]|$)/u';
+        } else {
+            $pattern = '/(?<=^|\s|[\(\[\{<"\'\«\‹\„\"\'\|\/\-\:\'\'])' . 
+                      $escaped_keyword . 
+                      '(?=$|\s|[\)\]\}>\"\'\»\›\"\'\|\/\-\.\,\:\;\!\?\'\'])' . 
+                      '/i';
+        }
+        
+        $keyword_replaced = false;
+        
+        $processed_content = preg_replace_callback(
+            '/>((?:(?!<[^>]*>).)+)</s',
+            function($matches) use ($pattern, $keyword, $url, $custom_class, &$replaced_keywords, $keyword_lower, &$keyword_replaced) {
+                $text = $matches[1];
+                
+                if ($keyword_replaced) {
+                    return $matches[0];
+                }
+                
+                if (preg_match($pattern, $text)) {
+                    $class_attr = $custom_class ? ' class="' . esc_attr($custom_class) . '"' : '';
+                    $replacement = '<a href="' . esc_url($url) . '"' . $class_attr . '>' . esc_html($keyword) . '</a>';
+                    
+                    $text = preg_replace($pattern, $replacement, $text, 1);
+                    $replaced_keywords[] = $keyword_lower;
+                    $keyword_replaced = true;
+                }
+                
+                return '>' . $text . '<';
+            },
+            $processed_content
+        );
+        
+        if ($keyword_replaced) {
+            continue;
+        }
+    }
+    
+    return str_replace($content_area['content'], $processed_content, $html);
+}
+
+function seojuice_extract_content_area(string $html): ?array {
+    $content_selectors = array(
+        '/<div[^>]*class="[^"]*\belementor-widget-theme-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\belementor-post__content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*data-elementor-type="wp-post"[^>]*>(.*?)<\/div>/is',
+        '/<article[^>]*class="[^"]*\b(post|entry|content|article)[^"]*"[^>]*>(.*?)<\/article>/is',
+        '/<article[^>]*>(.*?)<\/article>/is',
+        '/<main[^>]*>(.*?)<\/main>/is',
+        '/<div[^>]*class="[^"]*\b(entry-content|post-content|article-content|content)[^"]*"[^>]*>(.*?)<\/div>/is',
+    );
+    
+    foreach ($content_selectors as $selector) {
+        if (preg_match($selector, $html, $matches)) {
+            return array(
+                'content' => $matches[0],
+                'inner' => isset($matches[2]) ? $matches[2] : $matches[1]
+            );
+        }
+    }
+    
+    return null;
+}
+
+function seojuice_add_ssr_flag(string $html): string {
+    $script = '<script>window.seojuiceSSR = true;</script>';
+    $html = preg_replace('/<\/body>/i', $script . "\n</body>", $html, 1);
+    return $html;
+}
+
+function seojuice_add_admin_menu(): void {
+    add_options_page(
+        'SEOJuice Settings',
+        'SEOJuice',
+        'manage_options',
+        'seojuice-settings',
+        'seojuice_render_settings_page'
+    );
+}
+add_action('admin_menu', 'seojuice_add_admin_menu');
+
+function seojuice_render_settings_page(): void {
+    if (!current_user_can('manage_options')) {
+        return;
+    }
+    
+    if (isset($_POST['seojuice_settings_submit'])) {
+        check_admin_referer('seojuice_settings_nonce');
+        
+        $mode = isset($_POST['seojuice_mode']) ? sanitize_text_field(wp_unslash($_POST['seojuice_mode'])) : '';
+        
+        if (in_array($mode, [SEOJUICE_MODE_SSR, SEOJUICE_MODE_SNIPPET])) {
+            update_option('seojuice_mode', $mode);
+            echo '<div class="notice notice-success"><p>Settings saved successfully!</p></div>';
+        } else {
+            echo '<div class="notice notice-error"><p>Invalid mode selected.</p></div>';
+        }
+    }
+    
+    if (isset($_POST['seojuice_clear_cache'])) {
+        check_admin_referer('seojuice_clear_cache_nonce');
+        
+        $success = seojuice_clear_all_caches();
+        if ($success) {
+            echo '<div class="notice notice-success"><p>Cache cleared successfully!</p></div>';
+        } else {
+            echo '<div class="notice notice-error"><p>Failed to clear cache.</p></div>';
+        }
+    }
+    
+    $current_mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    $cache_count = seojuice_get_cache_count();
+    
+    ?>
+    <div class="wrap">
+        <h1>SEOJuice Settings</h1>
+        
+        <form method="post" action="">
+            <?php wp_nonce_field('seojuice_settings_nonce'); ?>
+            
+            <table class="form-table">
+                <tr>
+                    <th scope="row">Operation Mode</th>
+                    <td>
+                        <fieldset>
+                            <label>
+                                <input type="radio" name="seojuice_mode" value="<?php echo esc_attr(SEOJUICE_MODE_SSR); ?>" 
+                                       <?php checked($current_mode, SEOJUICE_MODE_SSR); ?>>
+                                <strong>SSR Mode (Recommended)</strong>
+                                <p class="description">Server-side rendering: Faster, better for SEO, content injected before page loads.</p>
+                            </label>
+                            <br><br>
+                            <label>
+                                <input type="radio" name="seojuice_mode" value="<?php echo esc_attr(SEOJUICE_MODE_SNIPPET); ?>" 
+                                       <?php checked($current_mode, SEOJUICE_MODE_SNIPPET); ?>>
+                                <strong>Snippet Mode</strong>
+                                <p class="description">Client-side JavaScript only: For testing or compatibility with specific themes.</p>
+                            </label>
+                        </fieldset>
+                        <p class="description">
+                            <em>Note: View tracking is enabled in both modes.</em>
+                        </p>
+                    </td>
+                </tr>
+            </table>
+            
+            <p class="submit">
+                <input type="submit" name="seojuice_settings_submit" class="button button-primary" value="Save Settings">
+            </p>
+        </form>
+        
+        <hr>
+        
+        <h2>Cache Management</h2>
+        <table class="form-table">
+            <tr>
+                <th scope="row">Cache Status</th>
+                <td>
+                    <p><strong><?php echo number_format($cache_count); ?></strong> pages cached</p>
+                    <p class="description">Cache expires after 6 hours. Cached data includes SEO meta tags and link suggestions.</p>
+                </td>
+            </tr>
+            <tr>
+                <th scope="row">Clear Cache</th>
+                <td>
+                    <form method="post" action="" style="display: inline;">
+                        <?php wp_nonce_field('seojuice_clear_cache_nonce'); ?>
+                        <input type="submit" name="seojuice_clear_cache" class="button button-secondary" 
+                               value="Clear All SEOJuice Cache" 
+                               onclick="return confirm('Are you sure you want to clear all cached SEO data?');">
+                    </form>
+                    <p class="description">Use this if you've updated your SEO settings or want to force refresh.</p>
+                </td>
+            </tr>
+        </table>
+        
+        <hr>
+        
+        <h2>Testing & Debugging</h2>
+        <p>Add <code>?seojuice_refresh=1</code> to any URL to bypass cache and fetch fresh SEO data.</p>
+        <p>Example: <code><?php echo esc_url(home_url('/?seojuice_refresh=1')); ?></code></p>
+    </div>
+    <?php
+}
+
+function seojuice_get_cache_count(): int {
+    global $wpdb;
+    $count = $wpdb->get_var(
+        $wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->options} 
+             WHERE option_name LIKE %s",
+            '_transient_seojuice_api_%'
+        )
+    );
+    return (int) $count;
+}
