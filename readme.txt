@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.1
+Stable tag: 2.0.2
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,11 +125,13 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.2 =
+* Enhanced click tracking to only monitor SEOJuice-generated links
+
 = 2.0.1 =
 * Fixed WordPress coding standards compliance
 * Updated plugin metadata and documentation
 * Minor performance improvements
-
 
 = 2.0.0 =
 * Major Update: Server-Side Rendering (SSR) mode now default
@@ -154,6 +156,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.2 =
+Enhanced link tracking with seojuice-link class for better analytics and click monitoring.
 
 = 2.0.1 =
 Minor update with improved documentation and WordPress coding standards compliance.
