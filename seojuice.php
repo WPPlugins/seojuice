@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.0
+Version: 2.0.1
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.0';
+const SEOJUICE_PLUGIN_VERSION = '2.0.1';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
@@ -211,7 +211,7 @@ function seojuice_log_error(string $message, array $context = array()): void {
         error_log(sprintf(
             'SEOJuice: %s - %s',
             $message,
-            json_encode($context)
+            wp_json_encode($context)
         ));
     }
 }
@@ -649,3 +649,4 @@ function seojuice_get_cache_count(): int {
     );
     return (int) $count;
 }
+
