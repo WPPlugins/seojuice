@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.2
+Version: 2.0.3
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.2';
+const SEOJUICE_PLUGIN_VERSION = '2.0.3';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
@@ -96,6 +96,10 @@ function seojuice_transform_html(string $html): string {
     
     $current_url = seojuice_get_current_url();
     
+    if (!seojuice_is_valid_content_url($current_url)) {
+        return $html;
+    }
+    
     $bypass_cache = false;
     if (isset($_GET['seojuice_refresh'])) {
         $refresh_value = sanitize_text_field(wp_unslash($_GET['seojuice_refresh']));
@@ -137,6 +141,55 @@ function seojuice_get_current_url(): string {
     $request_uri = isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '';
     $path = strtok($request_uri, '?');
     return $protocol . $host . $path;
+}
+
+function seojuice_is_valid_content_url(string $url): bool {
+    $path = wp_parse_url($url, PHP_URL_PATH);
+    if (!$path) {
+        $path = '/';
+    }
+    
+    $blocked_paths = array(
+        '/wp-includes/',
+        '/wp-content/',
+        '/wp-admin/',
+        '/wp-json/',
+        '/feed/',
+        '/xmlrpc.php',
+        '/wp-login.php',
+        '/wp-cron.php',
+    );
+    
+    foreach ($blocked_paths as $blocked) {
+        if (stripos($path, $blocked) !== false) {
+            return false;
+        }
+    }
+    
+    $blocked_extensions = array(
+        '.js', '.css', '.map', '.json',
+        '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico',
+        '.woff', '.woff2', '.ttf', '.eot',
+        '.pdf', '.zip', '.xml', '.txt',
+        '.mp3', '.mp4', '.webm', '.ogg',
+    );
+    
+    $path_lower = strtolower($path);
+    foreach ($blocked_extensions as $ext) {
+        if (substr($path_lower, -strlen($ext)) === $ext) {
+            return false;
+        }
+    }
+    
+    if (strlen($path) > 500) {
+        return false;
+    }
+    
+    if (preg_match('/[<>\{\}\[\]\(\)=]/', $path)) {
+        return false;
+    }
+    
+    return true;
 }
 
 function seojuice_is_html_response(): bool {
@@ -653,4 +706,3 @@ function seojuice_get_cache_count(): int {
     );
     return (int) $count;
 }
-
