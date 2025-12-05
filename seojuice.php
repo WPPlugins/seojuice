@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.3
+Version: 2.0.4
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.3';
+const SEOJUICE_PLUGIN_VERSION = '2.0.4';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
@@ -517,9 +517,11 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
         $keyword_replaced = false;
         
         $processed_content = preg_replace_callback(
-            '/>((?:(?!<[^>]*>).)+)</s',
+            '/<(p|li|span|div|td|blockquote|dd|figcaption)(\s[^>]*)?>([^<]+)</is',
             function($matches) use ($pattern, $keyword, $url, $custom_class, &$replaced_keywords, $keyword_lower, &$keyword_replaced) {
-                $text = $matches[1];
+                $tag = $matches[1];
+                $attrs = $matches[2] ?? '';
+                $text = $matches[3];
                 
                 if ($keyword_replaced) {
                     return $matches[0];
@@ -538,7 +540,7 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
                     $keyword_replaced = true;
                 }
                 
-                return '>' . $text . '<';
+                return '<' . $tag . $attrs . '>' . $text . '<';
             },
             $processed_content
         );

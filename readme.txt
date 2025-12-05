@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.3
+Stable tag: 2.0.4
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,10 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.4 =
+* Fixed structured data corruption - internal links no longer injected into JSON-LD scripts
+* Restricted link injection to content elements only (p, li, span, div, td, blockquote, dd, figcaption)
+* Prevents links from being added inside script tags, style tags, headings, and other non-content elements
 
 = 2.0.3 =
 * Added URL validation to prevent API calls for non-content pages
@@ -164,6 +168,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.4 =
+Critical fix: Prevents internal links from being injected into structured data (JSON-LD), which was causing invalid schema markup.
 
 = 2.0.3 =
 Performance fix: Prevents unnecessary API calls for WordPress core files and static assets.
