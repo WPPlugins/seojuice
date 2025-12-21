@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.5
+Stable tag: 2.0.6
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,10 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.6 =
+* Added JavaScript source option: choose between CDN or local hosting
+* Improved privacy option for users who prefer no external dependencies
+
 = 2.0.5 =
 * Added universal cache compatibility layer for 10+ major caching plugins
 * Fixed NitroPack conflict (error 2006: third party caching system detected)
@@ -179,6 +183,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.6 =
+New feature: Choose between CDN or local hosting for JavaScript file. Improves privacy and reduces external dependencies. CDN remains default.
 
 = 2.0.5 =
 Universal cache compatibility: Adds automatic compatibility with 10+ major caching plugins. No configuration needed.

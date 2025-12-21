@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.5
+Version: 2.0.6
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -13,17 +13,22 @@ Tested with: NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cac
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.5';
+const SEOJUICE_PLUGIN_VERSION = '2.0.6';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
 const SEOJUICE_MODE_SNIPPET = 'snippet';
+const SEOJUICE_JS_SOURCE_CDN = 'cdn';
+const SEOJUICE_JS_SOURCE_LOCAL = 'local';
 
 register_activation_hook(__FILE__, 'seojuice_activate');
 
 function seojuice_activate(): void {
     if (get_option('seojuice_mode') === false) {
         add_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    }
+    if (get_option('seojuice_js_source') === false) {
+        add_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
     }
 }
 
@@ -80,13 +85,25 @@ function seojuice_init(): void {
 add_action('init', 'seojuice_init');
 
 function seojuice_enqueue_tracking_script(): void {
-    wp_enqueue_script(
-        'seojuice-script',
-        'https://cdn.seojuice.io/suggestions.v1.js',
-        array(),
-        SEOJUICE_PLUGIN_VERSION,
-        array('strategy' => 'defer')
-    );
+    $js_source = get_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
+    
+    if ($js_source === SEOJUICE_JS_SOURCE_LOCAL) {
+        wp_enqueue_script(
+            'seojuice-script',
+            plugin_dir_url(__FILE__) . 'suggestions.js',
+            array(),
+            SEOJUICE_PLUGIN_VERSION,
+            array('strategy' => 'defer')
+        );
+    } else {
+        wp_enqueue_script(
+            'seojuice-script',
+            'https://cdn.seojuice.io/suggestions.v1.js',
+            array(),
+            SEOJUICE_PLUGIN_VERSION,
+            array('strategy' => 'defer')
+        );
+    }
     
     add_filter('rocket_minify_excluded_external_js', 'seojuice_exclude_from_optimizers');
     add_filter('sgo_javascript_combine_excluded_external_paths', 'seojuice_exclude_from_optimizers');
@@ -774,12 +791,24 @@ function seojuice_render_settings_page(): void {
         check_admin_referer('seojuice_settings_nonce');
         
         $mode = isset($_POST['seojuice_mode']) ? sanitize_text_field(wp_unslash($_POST['seojuice_mode'])) : '';
+        $js_source = isset($_POST['seojuice_js_source']) ? sanitize_text_field(wp_unslash($_POST['seojuice_js_source'])) : '';
+        
+        $updated = false;
         
         if (in_array($mode, [SEOJUICE_MODE_SSR, SEOJUICE_MODE_SNIPPET])) {
             update_option('seojuice_mode', $mode);
+            $updated = true;
+        }
+        
+        if (in_array($js_source, [SEOJUICE_JS_SOURCE_CDN, SEOJUICE_JS_SOURCE_LOCAL])) {
+            update_option('seojuice_js_source', $js_source);
+            $updated = true;
+        }
+        
+        if ($updated) {
             echo '<div class="notice notice-success"><p>Settings saved successfully!</p></div>';
         } else {
-            echo '<div class="notice notice-error"><p>Invalid mode selected.</p></div>';
+            echo '<div class="notice notice-error"><p>Invalid settings selected.</p></div>';
         }
     }
     
@@ -795,6 +824,7 @@ function seojuice_render_settings_page(): void {
     }
     
     $current_mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    $current_js_source = get_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
     $cache_count = seojuice_get_cache_count();
     
     ?>
@@ -825,6 +855,29 @@ function seojuice_render_settings_page(): void {
                         </fieldset>
                         <p class="description">
                             <em>Note: View tracking is enabled in both modes.</em>
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th scope="row">JavaScript Source</th>
+                    <td>
+                        <fieldset>
+                            <label>
+                                <input type="radio" name="seojuice_js_source" value="<?php echo esc_attr(SEOJUICE_JS_SOURCE_CDN); ?>" 
+                                       <?php checked($current_js_source, SEOJUICE_JS_SOURCE_CDN); ?>>
+                                <strong>CDN (Default)</strong>
+                                <p class="description">Load from cdn.seojuice.io - Fast global delivery, automatically updated.</p>
+                            </label>
+                            <br><br>
+                            <label>
+                                <input type="radio" name="seojuice_js_source" value="<?php echo esc_attr(SEOJUICE_JS_SOURCE_LOCAL); ?>" 
+                                       <?php checked($current_js_source, SEOJUICE_JS_SOURCE_LOCAL); ?>>
+                                <strong>Local Hosting</strong>
+                                <p class="description">Serve from your WordPress site - Better for privacy, no external dependencies.</p>
+                            </label>
+                        </fieldset>
+                        <p class="description">
+                            <em>Note: Local hosting eliminates external requests but requires plugin updates for JS changes.</em>
                         </p>
                     </td>
                 </tr>
