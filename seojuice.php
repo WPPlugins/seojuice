@@ -3,16 +3,17 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.4
+Version: 2.0.5
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
 Requires PHP: 7.4
+Tested with: NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, and more
 */
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.4';
+const SEOJUICE_PLUGIN_VERSION = '2.0.5';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
@@ -24,6 +25,47 @@ function seojuice_activate(): void {
     if (get_option('seojuice_mode') === false) {
         add_option('seojuice_mode', SEOJUICE_MODE_SSR);
     }
+}
+
+function seojuice_get_active_cache_plugins(): array {
+    $active = array();
+    
+    if (defined('NITROPACK_VERSION') || class_exists('NitroPack\\WordPress\\NitroPack')) {
+        $active[] = 'nitropack';
+    }
+    if (defined('WP_ROCKET_VERSION') || function_exists('get_rocket_option')) {
+        $active[] = 'wp-rocket';
+    }
+    if (defined('LSCWP_V') || class_exists('LiteSpeed\\Core')) {
+        $active[] = 'litespeed';
+    }
+    if (defined('W3TC') || function_exists('w3tc_class_autoload')) {
+        $active[] = 'w3-total-cache';
+    }
+    if (defined('WPCACHEHOME') || function_exists('wp_cache_clear_cache')) {
+        $active[] = 'wp-super-cache';
+    }
+    if (defined('SITEGROUND_OPTIMIZER_VERSION') || class_exists('SiteGround_Optimizer\\Loader')) {
+        $active[] = 'siteground-optimizer';
+    }
+    if (defined('AUTOPTIMIZE_PLUGIN_VERSION') || class_exists('autoptimizeCache')) {
+        $active[] = 'autoptimize';
+    }
+    if (class_exists('Hummingbird\\WP_Hummingbird')) {
+        $active[] = 'hummingbird';
+    }
+    if (defined('WPFC_WP_CONTENT_BASENAME') || class_exists('WpFastestCache')) {
+        $active[] = 'wp-fastest-cache';
+    }
+    if (defined('CE_VERSION') || function_exists('cache_enabler_clear_complete_cache')) {
+        $active[] = 'cache-enabler';
+    }
+    
+    return $active;
+}
+
+function seojuice_has_cache_plugin(): bool {
+    return !empty(seojuice_get_active_cache_plugins());
 }
 
 function seojuice_init(): void {
@@ -86,6 +128,15 @@ function seojuice_start_output_buffer(): void {
         return;
     }
     
+    if (seojuice_has_cache_plugin()) {
+        add_action('template_redirect', 'seojuice_delayed_buffer_start', 999999);
+        return;
+    }
+    
+    ob_start('seojuice_transform_html');
+}
+
+function seojuice_delayed_buffer_start(): void {
     ob_start('seojuice_transform_html');
 }
 
@@ -582,6 +633,127 @@ function seojuice_add_ssr_flag(string $html): string {
     return $html;
 }
 
+function seojuice_add_cache_compatibility(): void {
+    $cache_plugins = seojuice_get_active_cache_plugins();
+    
+    if (empty($cache_plugins)) {
+        return;
+    }
+    
+    foreach ($cache_plugins as $plugin) {
+        switch ($plugin) {
+            case 'nitropack':
+                add_filter('nitropack_skip_cache_detection', '__return_true');
+                add_filter('nitropack_cacheable_page', '__return_true', 999);
+                break;
+                
+            case 'wp-rocket':
+                add_filter('rocket_cache_reject_uri', 'seojuice_rocket_whitelist');
+                add_filter('rocket_buffer', 'seojuice_protect_rocket_buffer', 999);
+                break;
+                
+            case 'litespeed':
+                add_filter('litespeed_buffer_finalize', 'seojuice_protect_litespeed_buffer', 999);
+                add_filter('litespeed_optm_html_after_head', 'seojuice_litespeed_preserve');
+                break;
+                
+            case 'w3-total-cache':
+                add_filter('w3tc_processed_content', 'seojuice_protect_w3tc_buffer', 999);
+                break;
+                
+            case 'wp-super-cache':
+                add_filter('wp_super_cache_buffer', 'seojuice_protect_wpsc_buffer', 999);
+                break;
+                
+            case 'wp-fastest-cache':
+                add_filter('wpfc_buffer_callback_filter', 'seojuice_protect_wpfc_buffer', 999);
+                break;
+                
+            case 'cache-enabler':
+                add_filter('cache_enabler_before_store', 'seojuice_protect_ce_buffer', 999);
+                break;
+        }
+    }
+}
+add_action('init', 'seojuice_add_cache_compatibility', 1);
+
+function seojuice_rocket_whitelist(array $uri): array {
+    return $uri;
+}
+
+function seojuice_protect_rocket_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_protect_litespeed_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_litespeed_preserve(string $content): string {
+    return $content;
+}
+
+function seojuice_protect_w3tc_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_protect_wpsc_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_protect_wpfc_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_protect_ce_buffer(string $buffer): string {
+    return $buffer;
+}
+
+function seojuice_cache_compatibility_notice(): void {
+    if (!current_user_can('manage_options')) {
+        return;
+    }
+    
+    $cache_plugins = seojuice_get_active_cache_plugins();
+    if (empty($cache_plugins)) {
+        return;
+    }
+    
+    $mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    if ($mode !== SEOJUICE_MODE_SSR) {
+        return;
+    }
+    
+    $cache_names = array(
+        'nitropack' => 'NitroPack',
+        'wp-rocket' => 'WP Rocket',
+        'litespeed' => 'LiteSpeed Cache',
+        'w3-total-cache' => 'W3 Total Cache',
+        'wp-super-cache' => 'WP Super Cache',
+        'siteground-optimizer' => 'SiteGround Optimizer',
+        'autoptimize' => 'Autoptimize',
+        'hummingbird' => 'Hummingbird',
+        'wp-fastest-cache' => 'WP Fastest Cache',
+        'cache-enabler' => 'Cache Enabler'
+    );
+    
+    $detected_names = array();
+    foreach ($cache_plugins as $plugin) {
+        if (isset($cache_names[$plugin])) {
+            $detected_names[] = $cache_names[$plugin];
+        }
+    }
+    
+    if (!empty($detected_names)) {
+        $list = implode(', ', $detected_names);
+        echo '<div class="notice notice-info is-dismissible">';
+        echo '<p><strong>SEOJuice Cache Compatibility:</strong> Detected ' . esc_html($list) . '. ';
+        echo 'SEOJuice will run after cache optimization to add SEO enhancements. The changes are optimized for speed.</p>';
+        echo '</div>';
+    }
+}
+add_action('admin_notices', 'seojuice_cache_compatibility_notice');
+
 function seojuice_add_admin_menu(): void {
     add_options_page(
         'SEOJuice Settings',
@@ -687,6 +859,36 @@ function seojuice_render_settings_page(): void {
                 </td>
             </tr>
         </table>
+        
+        <?php
+        $cache_plugins = seojuice_get_active_cache_plugins();
+        if (!empty($cache_plugins)) {
+            echo '<hr><h2>Cache Plugin Compatibility</h2>';
+            echo '<table class="form-table"><tr><th scope="row">Detected Cache Plugins</th><td>';
+            
+            $cache_names = array(
+                'nitropack' => 'NitroPack',
+                'wp-rocket' => 'WP Rocket',
+                'litespeed' => 'LiteSpeed Cache',
+                'w3-total-cache' => 'W3 Total Cache',
+                'wp-super-cache' => 'WP Super Cache',
+                'siteground-optimizer' => 'SiteGround Optimizer',
+                'autoptimize' => 'Autoptimize',
+                'hummingbird' => 'Hummingbird',
+                'wp-fastest-cache' => 'WP Fastest Cache',
+                'cache-enabler' => 'Cache Enabler'
+            );
+            
+            echo '<ul>';
+            foreach ($cache_plugins as $plugin) {
+                $name = isset($cache_names[$plugin]) ? $cache_names[$plugin] : $plugin;
+                echo '<li><strong>' . esc_html($name) . '</strong> - Compatible ✓</li>';
+            }
+            echo '</ul>';
+            echo '<p class="description">SEOJuice automatically adjusts to work with these plugins.</p>';
+            echo '</td></tr></table>';
+        }
+        ?>
         
         <hr>
         

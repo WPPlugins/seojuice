@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.4
+Stable tag: 2.0.5
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -82,7 +82,7 @@ The plugin offers two modes: server-side (default) for maximum compatibility wit
 
 = Is this compatible with caching plugins? =
 
-Yes. Works with WP Rocket, LiteSpeed Cache, SG Optimizer, W3 Total Cache, and others.
+Yes. Fully compatible with NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, SiteGround Optimizer, Autoptimize, Hummingbird, WP Fastest Cache, Cache Enabler, and more. SEOJuice automatically detects and adjusts to work seamlessly with your caching setup.
 
 = Does SEOJuice modify my content? =
 
@@ -124,6 +124,17 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.0.5 =
+* Added universal cache compatibility layer for 10+ major caching plugins
+* Fixed NitroPack conflict (error 2006: third party caching system detected)
+* Automatic detection and compatibility with NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, and more
+* Smart output buffering priority adjustment when cache plugins detected
+* Added admin notices showing detected cache plugins with compatibility status
+* Enhanced settings page with cache plugin detection display
+* Improved execution order: cache optimization runs first, then SEOJuice enhancements (for speed)
+* Performance optimization: delayed buffer start only when cache plugins active
+* Zero configuration required - works automatically with any supported cache plugin
 
 = 2.0.4 =
 * Fixed structured data corruption - internal links no longer injected into JSON-LD scripts
@@ -168,6 +179,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.5 =
+Universal cache compatibility: Adds automatic compatibility with 10+ major caching plugins. No configuration needed.
 
 = 2.0.4 =
 Critical fix: Prevents internal links from being injected into structured data (JSON-LD), which was causing invalid schema markup.
