@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.6
+Stable tag: 2.0.7
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,9 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.7 =
+* Added new plugin assets (banner, icon, screenshots)
+
 = 2.0.6 =
 * Added JavaScript source option: choose between CDN or local hosting
 * Improved privacy option for users who prefer no external dependencies
@@ -183,6 +186,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.7 =
+Minor update: Added new plugin assets for improved WordPress.org directory presentation.
 
 = 2.0.6 =
 New feature: Choose between CDN or local hosting for JavaScript file. Improves privacy and reduces external dependencies. CDN remains default.
