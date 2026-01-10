@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.9
+Version: 2.0.10
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.7';
+const SEOJUICE_PLUGIN_VERSION = '2.0.9';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -27,15 +27,18 @@ register_deactivation_hook(__FILE__, 'seojuice_deactivate');
 function seojuice_activate(): void {
     $current_version = get_option('seojuice_version', '0.0.0');
     
-    if (version_compare($current_version, '2.0.7', '<')) {
+    if (version_compare($current_version, '2.0.9', '<')) {
         if (get_option('seojuice_mode') === false) {
             add_option('seojuice_mode', SEOJUICE_MODE_SSR);
         }
         if (get_option('seojuice_js_source') === false) {
             add_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
         }
+        if (get_option('seojuice_default_category') === false) {
+            add_option('seojuice_default_category', 1);
+        }
         
-        update_option('seojuice_version', '2.0.7');
+        update_option('seojuice_version', '2.0.9');
     }
 }
 
@@ -377,6 +380,7 @@ function seojuice_cache_api_data(string $url, array $data): void {
 function seojuice_clear_all_caches(): bool {
     global $wpdb;
     
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Intentional cache clearing operation
     $deleted = $wpdb->query(
         $wpdb->prepare(
             "DELETE FROM {$wpdb->options} 
@@ -1156,6 +1160,7 @@ function seojuice_render_settings_page(): void {
 
 function seojuice_get_cache_count(): int {
     global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Admin display only, low frequency
     $count = $wpdb->get_var(
         $wpdb->prepare(
             "SELECT COUNT(*) FROM {$wpdb->options} 
@@ -1396,6 +1401,8 @@ function seojuice_handle_connection(): void {
         $wordpress_url = home_url();
         $wordpress_version = get_bloginfo('version');
         
+        update_option('seojuice_api_key', $api_key);
+        
         $connect_url = SEOJUICE_API_BASE . SEOJUICE_CONNECT_ENDPOINT;
         
         $response = wp_remote_post($connect_url, array(
@@ -1412,6 +1419,7 @@ function seojuice_handle_connection(): void {
     ));
     
     if (is_wp_error($response)) {
+        delete_option('seojuice_api_key');
         echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($response->get_error_message()) . '</p></div>';
         return;
     }
@@ -1419,22 +1427,25 @@ function seojuice_handle_connection(): void {
         $body = json_decode(wp_remote_retrieve_body($response), true);
         
         if (!is_array($body)) {
+            delete_option('seojuice_api_key');
             echo '<div class="notice notice-error"><p>Connection failed: Invalid response from SEOJuice.</p></div>';
             return;
         }
         
         if ($body['success'] ?? false) {
-            update_option('seojuice_api_key', $api_key);
             update_option('seojuice_connected', true);
             update_option('seojuice_connected_date', current_time('mysql'));
             
             $dashboard_url = $body['dashboard_url'] ?? SEOJUICE_API_BASE;
             echo '<div class="notice notice-success"><p>Connected successfully! <a href="' . esc_url($dashboard_url) . '" target="_blank">Configure auto-publish settings</a></p></div>';
         } else {
+            delete_option('seojuice_api_key');
+            
             $error_message = $body['message'] ?? 'Unknown error occurred';
             echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($error_message) . '</p></div>';
         }
     } catch (Exception $e) {
+        delete_option('seojuice_api_key');
         error_log('SEOJuice connection error: ' . $e->getMessage());
         echo '<div class="notice notice-error"><p>Connection failed due to an unexpected error. Please try again or contact support.</p></div>';
     }

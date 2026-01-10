@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.7
+Stable tag: 2.0.10
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,13 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.9 =
+* Improvement: User-selectable category for auto-published articles
+* Improvement: Removed automatic "SEOJuice Articles" category creation
+* Security: Removed PHP/WordPress version disclosure from status endpoint
+* Fix: WordPress coding standards compliance (gmdate, wp_parse_url, wp_json_encode)
+* Fix: Added proper phpcs annotations for safe direct queries
+
 = 2.0.7 =
 * NEW: Auto-publish feature - Automatically publish content gap articles to WordPress
 * NEW: WordPress connection with one-click setup (no manual API key entry)
@@ -196,7 +203,7 @@ This plugin connects to SEOJuice services:
 == Upgrade Notice ==
 
 = 2.0.9 =
-Fix small issues
+Enhanced auto-publish: User-selectable categories, improved security, WordPress coding standards compliance.
 
 = 2.0.8 =
 Version Bump, cleanup
