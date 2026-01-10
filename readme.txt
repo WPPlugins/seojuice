@@ -126,7 +126,15 @@ This plugin connects to SEOJuice services:
 == Changelog ==
 
 = 2.0.7 =
-* Added new plugin assets (banner, icon, screenshots)
+* NEW: Auto-publish feature - Automatically publish content gap articles to WordPress
+* NEW: WordPress connection with one-click setup (no manual API key entry)
+* NEW: Article tracking tab showing all SEOJuice-published articles
+* NEW: REST API endpoints for article publishing and management
+* Added: Publish frequency configuration (1-7 days)
+* Added: Batch size configuration (1-5 articles per batch)
+* Added: Configurable publish status (draft/pending/publish)
+* Added: Per-article auto-publish toggle from SEOJuice dashboard
+* Added: Article metadata tracking in WordPress
 
 = 2.0.6 =
 * Added JavaScript source option: choose between CDN or local hosting
@@ -187,8 +195,11 @@ This plugin connects to SEOJuice services:
 
 == Upgrade Notice ==
 
+= 2.0.8 =
+Version Bump, cleanup
+
 = 2.0.7 =
-Minor update: Added new plugin assets for improved WordPress.org directory presentation.
+Major update: Auto-publish content gap articles to WordPress with one-click setup.
 
 = 2.0.6 =
 New feature: Choose between CDN or local hosting for JavaScript file. Improves privacy and reduces external dependencies. CDN remains default.

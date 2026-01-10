@@ -3,18 +3,18 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.6
+Version: 2.0.7
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
 Requires PHP: 7.4
-Tested with: NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, and more
 */
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.6';
+const SEOJUICE_PLUGIN_VERSION = '2.0.7';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
+const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
 const SEOJUICE_MODE_SNIPPET = 'snippet';
@@ -22,14 +22,24 @@ const SEOJUICE_JS_SOURCE_CDN = 'cdn';
 const SEOJUICE_JS_SOURCE_LOCAL = 'local';
 
 register_activation_hook(__FILE__, 'seojuice_activate');
+register_deactivation_hook(__FILE__, 'seojuice_deactivate');
 
 function seojuice_activate(): void {
-    if (get_option('seojuice_mode') === false) {
-        add_option('seojuice_mode', SEOJUICE_MODE_SSR);
+    $current_version = get_option('seojuice_version', '0.0.0');
+    
+    if (version_compare($current_version, '2.0.7', '<')) {
+        if (get_option('seojuice_mode') === false) {
+            add_option('seojuice_mode', SEOJUICE_MODE_SSR);
+        }
+        if (get_option('seojuice_js_source') === false) {
+            add_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
+        }
+        
+        update_option('seojuice_version', '2.0.7');
     }
-    if (get_option('seojuice_js_source') === false) {
-        add_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
-    }
+}
+
+function seojuice_deactivate(): void {
 }
 
 function seojuice_get_active_cache_plugins(): array {
@@ -787,6 +797,8 @@ function seojuice_render_settings_page(): void {
         return;
     }
     
+    $active_tab = isset($_GET['tab']) ? sanitize_text_field(wp_unslash($_GET['tab'])) : 'general';
+    
     if (isset($_POST['seojuice_settings_submit'])) {
         check_admin_referer('seojuice_settings_nonce');
         
@@ -823,14 +835,41 @@ function seojuice_render_settings_page(): void {
         }
     }
     
+    if (isset($_POST['seojuice_connect'])) {
+        check_admin_referer('seojuice_connect_nonce');
+        seojuice_handle_connection();
+    }
+    
+    if (isset($_POST['seojuice_disconnect'])) {
+        check_admin_referer('seojuice_disconnect_nonce');
+        delete_option('seojuice_api_key');
+        delete_option('seojuice_connected');
+        echo '<div class="notice notice-success"><p>Disconnected from SEOJuice successfully!</p></div>';
+    }
+    
+    if (isset($_POST['seojuice_save_autopublish_settings'])) {
+        check_admin_referer('seojuice_autopublish_settings_nonce');
+        $category_id = intval($_POST['seojuice_default_category'] ?? 1);
+        update_option('seojuice_default_category', $category_id);
+        echo '<div class="notice notice-success"><p>Auto-publish settings saved!</p></div>';
+    }
+    
     $current_mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
     $current_js_source = get_option('seojuice_js_source', SEOJUICE_JS_SOURCE_CDN);
     $cache_count = seojuice_get_cache_count();
+    $is_connected = get_option('seojuice_connected', false);
     
     ?>
     <div class="wrap">
         <h1>SEOJuice Settings</h1>
         
+        <h2 class="nav-tab-wrapper">
+            <a href="?page=seojuice-settings&tab=general" class="nav-tab <?php echo $active_tab === 'general' ? 'nav-tab-active' : ''; ?>">General</a>
+            <a href="?page=seojuice-settings&tab=autopublish" class="nav-tab <?php echo $active_tab === 'autopublish' ? 'nav-tab-active' : ''; ?>">Auto-Publish</a>
+            <a href="?page=seojuice-settings&tab=articles" class="nav-tab <?php echo $active_tab === 'articles' ? 'nav-tab-active' : ''; ?>">SEOJuice Articles</a>
+        </h2>
+        
+        <?php if ($active_tab === 'general'): ?>
         <form method="post" action="">
             <?php wp_nonce_field('seojuice_settings_nonce'); ?>
             
@@ -949,6 +988,168 @@ function seojuice_render_settings_page(): void {
         <p>Add <code>?seojuice_refresh=1</code> to any URL to bypass cache and fetch fresh SEO data.</p>
         <p>Example: <code><?php echo esc_url(home_url('/?seojuice_refresh=1')); ?></code></p>
     </div>
+    <?php endif; ?>
+    
+    <?php if ($active_tab === 'autopublish'): ?>
+    <div style="margin-top: 20px;">
+        <h2>Auto-Publish Connection</h2>
+        
+        <?php if ($is_connected): ?>
+            <div class="notice notice-success inline" style="padding: 10px; margin: 10px 0;">
+                <p><strong>✓ Connected to SEOJuice</strong></p>
+                <p>Connected on: <?php echo esc_html(get_option('seojuice_connected_date', 'Unknown')); ?></p>
+                <p>API Key: <?php echo esc_html(substr(get_option('seojuice_api_key', ''), 0, 10) . '...'); ?></p>
+            </div>
+            
+            <hr style="margin: 30px 0;">
+            
+            <h3>WordPress Settings</h3>
+            <form method="post" action="">
+                <?php wp_nonce_field('seojuice_autopublish_settings_nonce'); ?>
+                <table class="form-table">
+                    <tr>
+                        <th scope="row">Default Category</th>
+                        <td>
+                            <?php
+                            $categories = get_categories(array('hide_empty' => false));
+                            $selected_category = get_option('seojuice_default_category', 1);
+                            ?>
+                            <select name="seojuice_default_category">
+                                <?php foreach ($categories as $category): ?>
+                                    <option value="<?php echo esc_attr($category->term_id); ?>" <?php selected($selected_category, $category->term_id); ?>>
+                                        <?php echo esc_html($category->name); ?> (<?php echo esc_html($category->count); ?> posts)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                            <p class="description">Auto-published articles will be assigned to this category.</p>
+                        </td>
+                    </tr>
+                </table>
+                <p class="submit">
+                    <input type="submit" name="seojuice_save_autopublish_settings" class="button button-primary" value="Save Settings">
+                </p>
+            </form>
+            
+            <hr style="margin: 30px 0;">
+            
+            <h3>Configure Auto-Publish Settings</h3>
+            <p>Visit your <a href="https://seojuice.io/dashboard/" target="_blank">SEOJuice Dashboard</a> to configure:</p>
+            <ul style="list-style: disc; margin-left: 20px;">
+                <li>Publishing frequency (every 1-7 days)</li>
+                <li>Number of articles per batch</li>
+                <li>Default publish status (draft/pending/publish)</li>
+                <li>Select which content gap suggestions to auto-publish</li>
+            </ul>
+            
+            <hr style="margin: 30px 0;">
+            
+            <form method="post" action="">
+                <?php wp_nonce_field('seojuice_disconnect_nonce'); ?>
+                <input type="submit" name="seojuice_disconnect" class="button button-secondary" value="Disconnect from SEOJuice" onclick="return confirm('Are you sure you want to disconnect? This will disable auto-publishing.');">
+            </form>
+        <?php else: ?>
+            <div class="notice notice-warning inline" style="padding: 10px; margin: 10px 0;">
+                <p><strong>Not Connected</strong></p>
+                <p>Connect your WordPress site to SEOJuice to enable automatic publishing of content gap articles.</p>
+            </div>
+            
+            <h3>How It Works</h3>
+            <ol style="margin-left: 20px;">
+                <li>Click the "Connect & Enable Auto-Publish" button below</li>
+                <li>WordPress will automatically connect to your SEOJuice account</li>
+                <li>Configure your auto-publish settings in the SEOJuice dashboard</li>
+                <li>Select content gap suggestions to auto-publish</li>
+                <li>Articles will be automatically published to WordPress as drafts</li>
+            </ol>
+            
+            <form method="post" action="" style="margin-top: 20px;">
+                <?php wp_nonce_field('seojuice_connect_nonce'); ?>
+                <input type="submit" name="seojuice_connect" class="button button-primary button-hero" value="Connect & Enable Auto-Publish">
+            </form>
+        <?php endif; ?>
+    </div>
+    <?php endif; ?>
+    
+    <?php if ($active_tab === 'articles'): ?>
+    <div style="margin-top: 20px;">
+        <h2>SEOJuice Articles</h2>
+        
+        <?php
+        $args = array(
+            'post_type' => 'post',
+            'posts_per_page' => 50,
+            'meta_key' => '_seojuice_published',
+            'meta_value' => true,
+            'orderby' => 'date',
+            'order' => 'DESC',
+        );
+        
+        $seojuice_posts = get_posts($args);
+        $total_count = count($seojuice_posts);
+        $published_count = count(array_filter($seojuice_posts, function($p) { return $p->post_status === 'publish'; }));
+        $draft_count = count(array_filter($seojuice_posts, function($p) { return $p->post_status === 'draft'; }));
+        ?>
+        
+        <div style="display: flex; gap: 20px; margin: 20px 0;">
+            <div style="background: #f0f0f1; padding: 15px; border-radius: 4px; flex: 1;">
+                <h3 style="margin: 0 0 5px 0;">Total Articles</h3>
+                <p style="font-size: 24px; font-weight: bold; margin: 0;"><?php echo esc_html($total_count); ?></p>
+            </div>
+            <div style="background: #d4edda; padding: 15px; border-radius: 4px; flex: 1;">
+                <h3 style="margin: 0 0 5px 0;">Published</h3>
+                <p style="font-size: 24px; font-weight: bold; margin: 0;"><?php echo esc_html($published_count); ?></p>
+            </div>
+            <div style="background: #fff3cd; padding: 15px; border-radius: 4px; flex: 1;">
+                <h3 style="margin: 0 0 5px 0;">Drafts</h3>
+                <p style="font-size: 24px; font-weight: bold; margin: 0;"><?php echo esc_html($draft_count); ?></p>
+            </div>
+        </div>
+        
+        <?php if (!empty($seojuice_posts)): ?>
+        <table class="wp-list-table widefat fixed striped">
+            <thead>
+                <tr>
+                    <th>Title</th>
+                    <th>Status</th>
+                    <th>Published Date</th>
+                    <th>Keywords</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($seojuice_posts as $post): 
+                    $keywords = json_decode(get_post_meta($post->ID, '_seojuice_keywords', true) ?? '[]', true);
+                    $published_date = get_post_meta($post->ID, '_seojuice_published_date', true);
+                ?>
+                <tr>
+                    <td><strong><?php echo esc_html($post->post_title); ?></strong></td>
+                    <td>
+                        <?php if ($post->post_status === 'publish'): ?>
+                            <span style="color: #46b450;">● Published</span>
+                        <?php elseif ($post->post_status === 'draft'): ?>
+                            <span style="color: #f0b849;">● Draft</span>
+                        <?php else: ?>
+                            <span style="color: #999;">● <?php echo esc_html(ucfirst($post->post_status)); ?></span>
+                        <?php endif; ?>
+                    </td>
+                    <td><?php echo esc_html($published_date ? date('M d, Y', strtotime($published_date)) : 'N/A'); ?></td>
+                    <td><?php echo esc_html(is_array($keywords) ? implode(', ', array_slice($keywords, 0, 3)) : ''); ?></td>
+                    <td>
+                        <a href="<?php echo esc_url(get_edit_post_link($post->ID)); ?>">Edit</a> | 
+                        <a href="<?php echo esc_url(get_permalink($post->ID)); ?>" target="_blank">View</a>
+                    </td>
+                </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+        <?php else: ?>
+        <div class="notice notice-info inline" style="padding: 10px; margin: 20px 0;">
+            <p>No SEOJuice articles found. Once you enable auto-publishing, articles will appear here.</p>
+        </div>
+        <?php endif; ?>
+    </div>
+    <?php endif; ?>
+    </div>
     <?php
 }
 
@@ -962,4 +1163,278 @@ function seojuice_get_cache_count(): int {
         )
     );
     return (int) $count;
+}
+
+function seojuice_register_rest_routes(): void {
+    register_rest_route('seojuice/v1', '/status', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_status',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+    
+    register_rest_route('seojuice/v1', '/publish', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_publish_post',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+    
+    register_rest_route('seojuice/v1', '/posts', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_get_posts',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+}
+add_action('rest_api_init', 'seojuice_register_rest_routes');
+
+function seojuice_rest_permission_check($request): bool {
+    $api_key = $request->get_header('X-SEOJuice-API-Key');
+    $stored_key = get_option('seojuice_api_key');
+    
+    if (empty($stored_key)) {
+        error_log('SEOJuice: REST API access attempt with no API key configured');
+        return false;
+    }
+    
+    if (empty($api_key)) {
+        error_log('SEOJuice: REST API access attempt without API key header');
+        return false;
+    }
+    
+    $rate_limit_key = 'seojuice_rest_rate_limit_' . md5($api_key);
+    $attempts = get_transient($rate_limit_key);
+    
+    if ($attempts === false) {
+        $attempts = 0;
+    }
+    
+    if ($attempts >= 50) {
+        error_log('SEOJuice: Rate limit exceeded for API key');
+        return false;
+    }
+    
+    $is_valid = hash_equals($stored_key, $api_key);
+    
+    if (!$is_valid) {
+        error_log('SEOJuice: REST API access attempt with invalid API key');
+        set_transient($rate_limit_key, $attempts + 1, 3600);
+        return false;
+    }
+    
+    set_transient($rate_limit_key, $attempts + 1, 3600);
+    
+    return true;
+}
+
+function seojuice_rest_status($request) {
+    try {
+        return new WP_REST_Response(array(
+            'status' => 'ok',
+            'version' => SEOJUICE_PLUGIN_VERSION,
+        ), 200);
+    } catch (Exception $e) {
+        error_log('SEOJuice: Status check error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'status' => 'error',
+            'message' => 'Status check failed',
+        ), 500);
+    }
+}
+
+function seojuice_rest_publish_post($request) {
+    try {
+        $params = $request->get_json_params();
+        
+        if (!is_array($params)) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Invalid request format',
+            ), 400);
+        }
+        
+        $title = sanitize_text_field($params['title'] ?? '');
+        $content = wp_kses_post($params['content'] ?? '');
+        $status = sanitize_text_field($params['status'] ?? 'draft');
+        $meta_description = sanitize_text_field($params['meta_description'] ?? '');
+        $keywords = is_array($params['keywords'] ?? null) ? $params['keywords'] : array();
+        $suggestion_id = intval($params['seojuice_suggestion_id'] ?? 0);
+        $website_id = intval($params['seojuice_website_id'] ?? 0);
+        
+        if (empty($title) || empty($content)) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Title and content are required',
+            ), 400);
+        }
+        
+        if (strlen($title) > 200) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Title is too long (max 200 characters)',
+            ), 400);
+        }
+        
+        $category_id = intval(get_option('seojuice_default_category', 1));
+        
+        $post_data = array(
+            'post_title' => $title,
+            'post_content' => $content,
+            'post_status' => in_array($status, array('draft', 'pending', 'publish')) ? $status : 'draft',
+            'post_category' => array($category_id),
+            'post_type' => 'post',
+        );
+        
+        $post_id = wp_insert_post($post_data, true);
+        
+        if (is_wp_error($post_id)) {
+            error_log('SEOJuice: Failed to create post - ' . $post_id->get_error_message());
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Failed to create post',
+            ), 500);
+        }
+        
+        update_post_meta($post_id, '_seojuice_published', true);
+        update_post_meta($post_id, '_seojuice_suggestion_id', $suggestion_id);
+        update_post_meta($post_id, '_seojuice_published_date', current_time('mysql'));
+        update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($keywords));
+        update_post_meta($post_id, '_seojuice_website_id', $website_id);
+        
+        if (!empty($meta_description)) {
+            update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta_description);
+            update_post_meta($post_id, '_aioseop_description', $meta_description);
+        }
+        
+        error_log(sprintf('SEOJuice: Published post %d - %s', $post_id, $title));
+        
+        return new WP_REST_Response(array(
+            'success' => true,
+            'post_id' => $post_id,
+            'post_url' => get_permalink($post_id),
+            'edit_url' => get_edit_post_link($post_id, 'raw'),
+        ), 201);
+        
+    } catch (Exception $e) {
+        error_log('SEOJuice: Publish error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Failed to create post due to an error',
+        ), 500);
+    }
+}
+
+function seojuice_rest_get_posts($request) {
+    try {
+        $per_page = intval($request->get_param('per_page') ?? 100);
+        
+        if ($per_page < 1 || $per_page > 100) {
+            $per_page = 100;
+        }
+        
+        $args = array(
+            'post_type' => 'post',
+            'posts_per_page' => $per_page,
+            'meta_key' => '_seojuice_published',
+            'meta_value' => true,
+            'orderby' => 'date',
+            'order' => 'DESC',
+        );
+        
+        $posts = get_posts($args);
+        
+        if (!is_array($posts)) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Failed to retrieve posts',
+            ), 500);
+        }
+        
+        $result = array();
+        
+        foreach ($posts as $post) {
+            $keywords_meta = get_post_meta($post->ID, '_seojuice_keywords', true);
+            $keywords = json_decode($keywords_meta ?: '[]', true);
+            
+            if (!is_array($keywords)) {
+                $keywords = array();
+            }
+            
+            $result[] = array(
+                'id' => $post->ID,
+                'title' => $post->post_title,
+                'status' => $post->post_status,
+                'url' => get_permalink($post->ID),
+                'edit_url' => get_edit_post_link($post->ID, 'raw'),
+                'published_date' => get_post_meta($post->ID, '_seojuice_published_date', true),
+                'keywords' => $keywords,
+                'suggestion_id' => get_post_meta($post->ID, '_seojuice_suggestion_id', true),
+            );
+        }
+        
+        return new WP_REST_Response($result, 200);
+        
+    } catch (Exception $e) {
+        error_log('SEOJuice: Get posts error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Failed to retrieve posts',
+        ), 500);
+    }
+}
+
+
+function seojuice_handle_connection(): void {
+    try {
+        $api_key = 'sj_' . bin2hex(random_bytes(16));
+        $domain = parse_url(home_url(), PHP_URL_HOST);
+        
+        if (empty($domain)) {
+            echo '<div class="notice notice-error"><p>Could not determine site domain.</p></div>';
+            return;
+        }
+        
+        $wordpress_url = home_url();
+        $wordpress_version = get_bloginfo('version');
+        
+        $connect_url = SEOJUICE_API_BASE . SEOJUICE_CONNECT_ENDPOINT;
+        
+        $response = wp_remote_post($connect_url, array(
+        'body' => json_encode(array(
+            'domain' => $domain,
+            'wordpress_url' => $wordpress_url,
+            'api_key' => $api_key,
+            'wordpress_version' => $wordpress_version,
+        )),
+        'headers' => array(
+            'Content-Type' => 'application/json',
+        ),
+        'timeout' => 15,
+    ));
+    
+    if (is_wp_error($response)) {
+        echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($response->get_error_message()) . '</p></div>';
+        return;
+    }
+    
+        $body = json_decode(wp_remote_retrieve_body($response), true);
+        
+        if (!is_array($body)) {
+            echo '<div class="notice notice-error"><p>Connection failed: Invalid response from SEOJuice.</p></div>';
+            return;
+        }
+        
+        if ($body['success'] ?? false) {
+            update_option('seojuice_api_key', $api_key);
+            update_option('seojuice_connected', true);
+            update_option('seojuice_connected_date', current_time('mysql'));
+            
+            $dashboard_url = $body['dashboard_url'] ?? SEOJUICE_API_BASE;
+            echo '<div class="notice notice-success"><p>Connected successfully! <a href="' . esc_url($dashboard_url) . '" target="_blank">Configure auto-publish settings</a></p></div>';
+        } else {
+            $error_message = $body['message'] ?? 'Unknown error occurred';
+            echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($error_message) . '</p></div>';
+        }
+    } catch (Exception $e) {
+        error_log('SEOJuice connection error: ' . $e->getMessage());
+        echo '<div class="notice notice-error"><p>Connection failed due to an unexpected error. Please try again or contact support.</p></div>';
+    }
 }
