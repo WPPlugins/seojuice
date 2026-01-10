@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.7
+Version: 2.0.9
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -179,6 +179,7 @@ function seojuice_transform_html(string $html): string {
     }
     
     $bypass_cache = false;
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public cache bypass parameter, no data modification
     if (isset($_GET['seojuice_refresh'])) {
         $refresh_value = sanitize_text_field(wp_unslash($_GET['seojuice_refresh']));
         $bypass_cache = $refresh_value === '1';
@@ -1132,7 +1133,7 @@ function seojuice_render_settings_page(): void {
                             <span style="color: #999;">● <?php echo esc_html(ucfirst($post->post_status)); ?></span>
                         <?php endif; ?>
                     </td>
-                    <td><?php echo esc_html($published_date ? date('M d, Y', strtotime($published_date)) : 'N/A'); ?></td>
+                    <td><?php echo esc_html($published_date ? gmdate('M d, Y', strtotime($published_date)) : 'N/A'); ?></td>
                     <td><?php echo esc_html(is_array($keywords) ? implode(', ', array_slice($keywords, 0, 3)) : ''); ?></td>
                     <td>
                         <a href="<?php echo esc_url(get_edit_post_link($post->ID)); ?>">Edit</a> | 
@@ -1385,7 +1386,7 @@ function seojuice_rest_get_posts($request) {
 function seojuice_handle_connection(): void {
     try {
         $api_key = 'sj_' . bin2hex(random_bytes(16));
-        $domain = parse_url(home_url(), PHP_URL_HOST);
+        $domain = wp_parse_url(home_url(), PHP_URL_HOST);
         
         if (empty($domain)) {
             echo '<div class="notice notice-error"><p>Could not determine site domain.</p></div>';
@@ -1398,7 +1399,7 @@ function seojuice_handle_connection(): void {
         $connect_url = SEOJUICE_API_BASE . SEOJUICE_CONNECT_ENDPOINT;
         
         $response = wp_remote_post($connect_url, array(
-        'body' => json_encode(array(
+        'body' => wp_json_encode(array(
             'domain' => $domain,
             'wordpress_url' => $wordpress_url,
             'api_key' => $api_key,

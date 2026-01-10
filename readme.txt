@@ -195,6 +195,9 @@ This plugin connects to SEOJuice services:
 
 == Upgrade Notice ==
 
+= 2.0.9 =
+Fix small issues
+
 = 2.0.8 =
 Version Bump, cleanup
 
