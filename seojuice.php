@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.10
+Version: 2.0.11
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.9';
+const SEOJUICE_PLUGIN_VERSION = '2.0.11';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -27,7 +27,7 @@ register_deactivation_hook(__FILE__, 'seojuice_deactivate');
 function seojuice_activate(): void {
     $current_version = get_option('seojuice_version', '0.0.0');
     
-    if (version_compare($current_version, '2.0.9', '<')) {
+    if (version_compare($current_version, '2.0.10', '<')) {
         if (get_option('seojuice_mode') === false) {
             add_option('seojuice_mode', SEOJUICE_MODE_SSR);
         }
@@ -638,13 +638,84 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
 
 function seojuice_extract_content_area(string $html): ?array {
     $content_selectors = array(
+        // === ELEMENTOR ===
         '/<div[^>]*class="[^"]*\belementor-widget-theme-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
         '/<div[^>]*class="[^"]*\belementor-post__content[^"]*"[^>]*>(.*?)<\/div>/is',
         '/<div[^>]*data-elementor-type="wp-post"[^>]*>(.*?)<\/div>/is',
-        '/<article[^>]*class="[^"]*\b(post|entry|content|article)[^"]*"[^>]*>(.*?)<\/article>/is',
+        '/<div[^>]*class="[^"]*\belementor-element[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === DIVI (Elegant Themes) ===
+        '/<div[^>]*class="[^"]*\bet_pb_post_content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bet_builder_inner_content[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === WPBAKERY (Visual Composer) ===
+        '/<div[^>]*class="[^"]*\bwpb_text_column[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bvc_column-inner[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === BEAVER BUILDER ===
+        '/<div[^>]*class="[^"]*\bfl-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bfl-builder-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === OXYGEN BUILDER ===
+        '/<div[^>]*class="[^"]*\boxy-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bct-section-inner-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === BRICKS BUILDER ===
+        '/<div[^>]*class="[^"]*\bbrxe-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bbricks-layout-inner[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === GUTENBERG / BLOCK EDITOR ===
+        '/<div[^>]*class="[^"]*\bwp-block-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bis-layout-constrained[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === THRIVE ARCHITECT ===
+        '/<div[^>]*class="[^"]*\btve_post_content[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bthrv_wrapper[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === BRIZY ===
+        '/<div[^>]*class="[^"]*\bbrz-root__container[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === BREAKDANCE ===
+        '/<div[^>]*class="[^"]*\bbde-entry-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === AVADA ===
+        '/<div[^>]*class="[^"]*\bfusion-fullwidth[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bpost-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === THEME.CO (X / Pro / Cornerstone) ===
+        '/<div[^>]*class="[^"]*\bx-main[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bcs-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === POPULAR THEMES ===
+        // Astra
+        '/<div[^>]*class="[^"]*\bast-entry-content[^"]*"[^>]*>(.*?)<\/div>/is',
+        // GeneratePress
+        '/<div[^>]*class="[^"]*\binside-article[^"]*"[^>]*>(.*?)<\/div>/is',
+        // Neve
+        '/<div[^>]*class="[^"]*\bnv-content-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
+        // Kadence
+        '/<div[^>]*class="[^"]*\bentry-content-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === GENERIC SEMANTIC HTML ===
+        '/<article[^>]*class="[^"]*\b(post|entry|content|article|hentry)[^"]*"[^>]*>(.*?)<\/article>/is',
         '/<article[^>]*>(.*?)<\/article>/is',
         '/<main[^>]*>(.*?)<\/main>/is',
-        '/<div[^>]*class="[^"]*\b(entry-content|post-content|article-content|content)[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*role="main"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*role="article"[^>]*>(.*?)<\/div>/is',
+        
+        // === SCHEMA.ORG MARKUP ===
+        '/<div[^>]*itemprop="articleBody"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*itemprop="text"[^>]*>(.*?)<\/div>/is',
+        
+        // === GENERIC CLASSES (catch-all, lower priority) ===
+        '/<div[^>]*class="[^"]*\b(entry-content|post-content|article-content|page-content|single-content)[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bsite-main[^"]*"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*class="[^"]*\bcontent-area[^"]*"[^>]*>(.*?)<\/div>/is',
+        
+        // === ID SELECTORS (common fallbacks) ===
+        '/<div[^>]*id="content"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*id="main-content"[^>]*>(.*?)<\/div>/is',
+        '/<div[^>]*id="primary"[^>]*>(.*?)<\/div>/is',        
     );
     
     foreach ($content_selectors as $selector) {
@@ -1038,12 +1109,16 @@ function seojuice_render_settings_page(): void {
             <hr style="margin: 30px 0;">
             
             <h3>Configure Auto-Publish Settings</h3>
-            <p>Visit your <a href="https://seojuice.io/dashboard/" target="_blank">SEOJuice Dashboard</a> to configure:</p>
+            <?php
+            $site_domain = wp_parse_url(home_url(), PHP_URL_HOST);
+            $dashboard_url = 'https://seojuice.io/dashboard/' . urlencode($site_domain) . '/keyword-suggestions';
+            ?>
+            <p>Visit your <a href="<?php echo esc_url($dashboard_url); ?>" target="_blank">SEOJuice Content Gap page</a> to:</p>
             <ul style="list-style: disc; margin-left: 20px;">
-                <li>Publishing frequency (every 1-7 days)</li>
-                <li>Number of articles per batch</li>
-                <li>Default publish status (draft/pending/publish)</li>
                 <li>Select which content gap suggestions to auto-publish</li>
+                <li>Configure publishing frequency (every 1-7 days)</li>
+                <li>Set number of articles per batch</li>
+                <li>Choose default publish status (draft/pending/publish)</li>
             </ul>
             
             <hr style="margin: 30px 0;">

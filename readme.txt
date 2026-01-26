@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.10
+Stable tag: 2.0.11
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,11 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.11 =
+* Expanded content detection for 15+ page builders (Divi, WPBakery, Beaver Builder, Oxygen, Bricks, Thrive, Brizy, Breakdance)
+* Added theme support: Avada, Astra, GeneratePress, Neve, Kadence
+* Added Schema.org and ARIA role detection for better SSR compatibility
+
 = 2.0.9 =
 * Improvement: User-selectable category for auto-published articles
 * Improvement: Removed automatic "SEOJuice Articles" category creation
@@ -201,6 +206,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.11 =
+Improved compatibility: SSR now works with 15+ page builders and popular themes.
 
 = 2.0.9 =
 Enhanced auto-publish: User-selectable categories, improved security, WordPress coding standards compliance.
