@@ -1,0 +1,579 @@
+// SEOJuice Suggestions Script
+// Read more at https://seojuice.io/
+// This script fetches SEO suggestions from SEOJuice and applies them to the page.
+if (typeof window.SEOJuice === 'undefined') {
+    const SEOJuice = {
+        init() {
+          if (window.loadedSeojuice) return;
+          
+          if (window.seojuiceSSR) {
+            this.enableTrackingOnly();
+            return;
+          }
+          
+          window.loadedSeojuice = true;
+  
+          const currentPageUrl = this.cleanUrl(window.location.href);
+          this.fetchSuggestions(currentPageUrl);
+        },
+        
+        enableTrackingOnly() {
+          window.loadedSeojuice = true;
+
+          const config = window.seojuiceConfig || {};
+          this.track_page_views = config.track_page_views !== false;
+          this.track_link_clicks = !!config.track_link_clicks;
+
+          if (this.track_page_views) {
+            this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
+          }
+
+          if (this.track_link_clicks) {
+            this.setupLinkClickTracking();
+          }
+        },
+        
+        setupLinkClickTracking() {
+          if (!this.track_link_clicks) return;
+          
+          document.addEventListener('click', (e) => {
+            const link = e.target.closest('a.seojuice-link');
+            if (link && link.href) {
+              this.linkClick(link.href, window.location.href);
+            }
+          });
+        },
+  
+        cleanUrl(url) {
+          // List of URL parameters to remove
+          const parametersToRemove = [
+            'utm_.*?',
+            'campaign_id=.*?',
+            'cid=.*?',
+            'lid=.*?',
+            '_pos=.*?',
+            'add-to-cart=.*?',
+            'logged_in=.*?',
+            '_sid=.*?',
+            'offer=.*?',
+            't=.*?',
+            'sscid=.*?',
+            '_kx=.*?',
+            'email=.*?',
+            'rdt_cid=.*?',
+            'rdt_uid=.*?',
+            'rdt_sid=.*?',
+            'timestamp=.*?',
+            'orderby=.*?',
+            'ad_group_id=.*?',
+            'cvg_source=.*?',
+            'cvg_adid=.*?',
+            'cvg_cid=.*?',
+            'filter_product_brand=.*?',
+            'filtering=.*?',
+            'filter_brand=.*?',
+            'gclid=.*?',
+            'fbclid=.*?',
+            'theme=.*?',
+            'source=.*?',
+            'gad_source=.*?',
+            'msclkid=.*?',
+            'gbraid=.*?',
+            'tw_source=.*?',
+            'tw_campaignid=.*?',
+            'gad_campaignid=.*?',
+            'tw_adgroupid=.*?',
+            '.*?session.*?id=.*?',
+            'tw_keywordid=.*?',
+            'tw_placementid=.*?',
+            '_gl=.*?',
+            '_ga_.*?',
+            '_gcl_.*?',
+            'tw_adid=.*?',
+            'placement=.*?',
+            'ad_position=.*?',
+            'ad_extension_id=.*?',
+            'search=.*?',
+            'geolocation=.*?',
+            'kw=.*?',
+            'kwid=.*?',
+            'glcid=.*?',
+          ];
+  
+          // Regex pattern with all parameters to NOT send them to SEOJuice
+          const pattern = `(?<=&|\\?)(${parametersToRemove.join('|')})(&|$)`;
+  
+          // Remove matching parameters from URL
+          return url.replace(new RegExp(pattern, 'igm'), '');
+        },
+  
+        showError(text) {
+          console.warn('[SeoJuice] Error:', text);
+        },
+  
+        fetchSuggestions(url) {
+          fetch('https://smart.seojuice.io/suggestions?url=' + encodeURIComponent(url))
+            .then(response => response.json())
+            .then(this.processSuggestions.bind(this))
+            .catch(this.showError);
+        },
+  
+        processSuggestions(data) {
+          const {
+            errors,
+            base,
+            isAsian,
+            insert_into_content_only,
+            suggestions,
+            images,
+            accessibility,
+            is_active,
+            custom_link_class,
+            structured_data,
+            og_title,
+            og_description,
+            og_url,
+            og_image,
+            meta_description,
+            meta_keywords,
+            title,
+            track_page_views,
+            track_link_clicks
+          } = data;
+  
+          if (errors.length > 0) {
+            errors.forEach(this.showError);
+            return;
+          }
+          if (!is_active) {
+            console.warn('Subscribe to automated SEO On-Page Optimizations at https://seojuice.io/pricing');
+          }
+  
+          this.track_page_views = track_page_views;
+          this.track_link_clicks = track_link_clicks;
+  
+          this.updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title });
+          this.processStructuredData(structured_data);
+          const linksChanged = this.processLinks(suggestions, isAsian, insert_into_content_only, custom_link_class);
+          this.processImages(images);
+          this.processAccessibilityElements(accessibility);
+  
+          if (track_page_views !== false) {
+            this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
+          }
+  
+          if (!linksChanged && Array.isArray(suggestions) && suggestions.length > 0) {
+            window.loadedSeojuice = false;
+          }
+  
+        },
+  
+        updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title }) {
+          const metaTagsConfig = [
+            { selector: 'meta[property="og:title"]', content: og_title, type: 'property', attr: 'og:title' },
+            { selector: 'meta[property="og:description"]', content: og_description, type: 'property', attr: 'og:description' },
+            { selector: 'meta[property="og:url"]', content: og_url, type: 'property', attr: 'og:url' },
+            { selector: 'meta[property="og:image"]', content: og_image, type: 'property', attr: 'og:image' },
+            { selector: 'meta[name="description"]', content: meta_description, type: 'name', attr: 'description' },
+            { selector: 'meta[name="keywords"]', content: meta_keywords, type: 'name', attr: 'keywords' }
+          ];
+  
+          metaTagsConfig.forEach(({ selector, content, type, attr }) => {
+            if (!content) return;
+            if (content === 'null') return;
+  
+            let tag = document.querySelector(selector);
+  
+            if (tag) {
+              tag.setAttribute('content', content);
+            } else {
+              tag = document.createElement('meta');
+              tag.setAttribute(type, attr);
+              tag.setAttribute('content', content);
+              document.head.appendChild(tag);
+            }
+          });
+  
+          // Handle title separately
+          if (title) {
+            let titleTag = document.querySelector('title');
+            if (titleTag) {
+              titleTag.textContent = title;
+            } else {
+              titleTag = document.createElement('title');
+              titleTag.textContent = title;
+              document.head.appendChild(titleTag);
+            }
+          }
+        },
+  
+        processStructuredData(structuredDataString) {
+          if (!structuredDataString) return;
+          if (structuredDataString === 'null') return;
+  
+          const existingYoastScript = document.getElementById('yoast-schema-graph');
+          if (existingYoastScript) return;
+  
+          try {
+            const jsonString = JSON.parse(structuredDataString);
+            const structuredData = JSON.parse(jsonString);
+  
+            const existingScripts = document.querySelectorAll('script[type="application/ld+json"]');
+            if (existingScripts.length > 0) {
+              return;
+            }
+  
+            const script = document.createElement('script');
+            script.type = 'application/ld+json';
+            script.textContent = JSON.stringify(structuredData, null, 2);
+            document.head.appendChild(script);
+  
+          } catch (error) {
+            this.showError('Failed to process structured data: ' + error.message);
+          }
+        },
+  
+        processLinks(links, isAsian, insertIntoContentOnly, custom_link_class) {
+          if (!Array.isArray(links)) return false;
+  
+          const contentOnlyTags = '.content, .article, .prose, .article-section, .content-area, .post-body, .post-content, .elementor-widget-container, .elementor-widget-theme-post-content, .blog-post, .article-body, .spnc-post-content, .article-body, .articlebody, .wysiwyg-text, .entry-content, .detail-description, .product-description';
+          const alreadyReplaced = new Set();
+          links.forEach(link => {
+            const el = document.createElement('a');
+            el.href = link.url;
+            el.innerText = link.keyword;
+            el.className = 'seojuice-link';
+            if (custom_link_class) {
+              el.className += ' ' + custom_link_class;
+            }
+  
+            this.replaceText(document.body, link.keyword, el, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced);
+          });
+          return alreadyReplaced.size > 0;
+        },
+        // We track anonymous statistics about internal links clicks that were generated by us.
+        // No cookies are used.
+        linkClick(clickedUrl, sourceUrl) {
+          try {
+            // Get referrer information
+            const referrer = document.referrer || '';
+            const cleanReferrer = referrer.split('?')[0];
+  
+            // Send tracking request asynchronously with referrer
+            const trackingUrl = new URL('https://smart.seojuice.io/clicks');
+            trackingUrl.searchParams.set('url', clickedUrl);
+            trackingUrl.searchParams.set('source', sourceUrl);
+            trackingUrl.searchParams.set('referrer', cleanReferrer);
+  
+            fetch(trackingUrl.toString()).catch(error => {});
+          } catch (error) {}
+        },
+        // We track anonymous statistics about the sources of the views.
+        // We track only page views to understand where the anonymized users are coming from.
+        // We track only if the visit was made with a referrer and comes from AI Search or if it's a crawler e.g. Googlebot, Perplexity, ChatGPT, etc.
+        // We don't gather any information about the user — only the source and if it's a crawler.
+        // No cookies are used.
+        trackPageView(pageUrl, referrer, userAgent) {
+          try {
+      
+            // If the user has no referrer, we don't track the page view. We don't care about direct clicks.
+            if ((!referrer || referrer.length < 1) && (!userAgent || userAgent.length < 1)) {
+              return;
+            }
+  
+            if (referrer.includes('seojuice.io')) {
+              return;
+            }
+  
+            // Don't track if referrer is from the same domain
+            try {
+              if (referrer && referrer.length > 0) {
+                const pageHostname = new URL(pageUrl).hostname;
+                const referrerHostname = new URL(referrer).hostname;
+                if (pageHostname === referrerHostname) {
+                  return;
+                }
+              }
+            } catch (e) {
+              return;
+            }
+          
+            // We don't need the query parameters in the URL
+            const cleanPageUrl = pageUrl.split('?')[0];
+  
+            const viewUrl = new URL('https://smart.seojuice.io/views');
+            viewUrl.searchParams.set('url', cleanPageUrl);
+            viewUrl.searchParams.set('referrer', referrer);
+            viewUrl.searchParams.set('user_agent', userAgent);
+  
+            fetch(viewUrl.toString()).catch(() => {});
+          } catch (error) {}
+        },
+  
+        replaceText(node, keyword, link, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced) {
+          const walker = document.createTreeWalker(
+            node,
+            NodeFilter.SHOW_TEXT,
+            {
+              acceptNode: function(node) {
+                const parent = node.parentNode;
+                const grandparent = parent.parentNode;
+  
+                // Check for content-only restriction
+                if (insertIntoContentOnly && !parent.closest(contentOnlyTags)) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+  
+                // Check for .link class
+                if (node.classList?.contains('link') || parent.classList?.contains('link') || grandparent.classList?.contains('link')) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+  
+                // Check unwanted tags
+                const unwantedTags = ["H1", "H2", "H3", "H4", "H5", "A", "CANVAS", "TABLE", "IMG", "FIGCAPTION", "SCRIPT"];
+                if (unwantedTags.includes(parent.tagName) || unwantedTags.includes(grandparent.tagName)) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+  
+                // Skip nodes with too little text to avoid replacing menu items etc
+                if (node.textContent.trim().length < 20 || node.textContent.trim().length < keyword.length * 3) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+  
+                return NodeFilter.FILTER_ACCEPT;
+              }
+            }
+          );
+  
+          // Normalize the keyword to handle UTF-8 characters
+          const plainTextPhrase = new DOMParser().parseFromString(keyword, 'text/html').body.textContent || "";
+          const escapedPlainTextPhrase = plainTextPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  
+          const regex = isAsian
+            ? new RegExp(`(?<=[\\p{IsHan}\\p{IsBopo}\\p{IsHira}\\p{IsKatakana}]?)${escapedPlainTextPhrase}[\\.{!\\?}(|\\]\\\\]?(?![a-zA-Z])(?=[\\)\\/]?)`, 'i')
+            : new RegExp(
+              `(?<=^|\\s|[([{<"'«‹„"'|/]|\\-|:|'|'|')` +
+              `${escapedPlainTextPhrase}` +
+              `(?=$|\\s|[)\\]}>"'»›"'|/]|\\-|[.,:;!?]|'|'|')`,
+              'gi'
+            );
+  
+          while (walker.nextNode()) {
+            const textNode = walker.currentNode;
+            if (alreadyReplaced.has(keyword.toLowerCase())) return;
+  
+            const match = textNode.textContent.match(regex);
+            if (match) {
+              const matchedText = match[0];
+              const anchorIndex = matchedText.toLowerCase().indexOf(keyword.toLowerCase());
+  
+              if (anchorIndex !== -1) {
+                if (this.isCompleteWordOrPhrase(matchedText, keyword)) {
+                  this.replaceTextWithLink(textNode, matchedText, anchorIndex, keyword, link);
+                  alreadyReplaced.add(keyword.toLowerCase());
+                  return;
+                }
+              }
+            }
+          }
+        },
+  
+        isCompleteWordOrPhrase(matchedText, keyword) {
+          const trimmedMatch = matchedText.toLowerCase().trim();
+          return trimmedMatch === keyword.toLowerCase() ||
+                ['.', ',', '!', ')', '?', '"', '’'].includes(trimmedMatch.slice(-1));
+        },
+  
+        replaceTextWithLink(textNode, matchedText, anchorIndex, keyword, link) {
+          const matchIndex = textNode.textContent.indexOf(matchedText);
+          const newLink = link.cloneNode(true);
+          const afterLink = textNode.splitText(matchIndex + anchorIndex);
+          afterLink.textContent = afterLink.textContent.substring(keyword.length);
+          textNode.parentNode.insertBefore(newLink, afterLink);
+  
+          if (this.track_link_clicks) {
+            newLink.addEventListener('click', (e) => {
+              this.linkClick(newLink.href, window.location.href);
+            });
+          }
+        },
+  
+        processImages(images) {
+          if (!Array.isArray(images)) return;
+  
+          // Get all images once upfront
+          const imgElements = document.querySelectorAll('img');
+  
+          const normalizeUrl = (url) => {
+            url = url.split('?')[0];
+            if (url.startsWith('https:')) {
+              return url.substring(6);
+            }
+            if (url.startsWith('http:')) {
+              return url.substring(5);
+            }
+            return url;
+          };
+  
+          // Create a Map for O(1) lookups
+          const imageMap = new Map(
+            images.map(img => [normalizeUrl(img.url), img.alt_text])
+          );
+  
+          const checkUrl = (url) => {
+            const normalizedUrl = normalizeUrl(url);
+            return imageMap.has(normalizedUrl) ? imageMap.get(normalizedUrl) : null;
+          };
+  
+          imgElements.forEach(img => {
+            var url = img.getAttribute('src') || img.getAttribute('data-src') || '';
+            // Check src
+            const altFromSrc = checkUrl(url);
+            if (altFromSrc) {
+              img.alt = altFromSrc;
+              return;
+            }
+  
+            // Check srcset if exists
+            if (img.getAttribute('srcset')) {
+              const srcsetUrls = img.srcset.split(',').map(s => s.trim().split(' ')[0]);
+              for (const url of srcsetUrls) {
+                const altFromSrcset = checkUrl(url);
+                if (altFromSrcset) {
+                  img.alt = altFromSrcset;
+                  break;
+                }
+              }
+            }
+          });
+        },
+  
+        processAccessibilityElements(accessibilityData) {
+          if (!Array.isArray(accessibilityData)) return;
+  
+          accessibilityData.forEach(element => {
+            const { raw_tag, tag_id, class_names, aria_label, element_hash } = element;
+  
+            // Try to find the element using various selectors
+            let targetElement = null;
+  
+            // Parse the raw_tag to extract attributes
+            const tempDiv = document.createElement('div');
+            tempDiv.innerHTML = raw_tag;
+            const parsedElement = tempDiv.firstElementChild;
+  
+            if (parsedElement) {
+              const tagName = parsedElement.tagName.toLowerCase();
+              const attributes = Array.from(parsedElement.attributes)
+                .map(attr => `[${attr.name}="${attr.value}"]`)
+                .join('');
+  
+              try {
+                // Create a specific selector based on the parsed element
+                const selector = `${tagName}${attributes}`;
+                targetElement = document.querySelector(selector);
+              } catch (e) {
+                return;
+              }
+  
+              // If not found, try a more lenient selector
+              if (!targetElement) {
+                const lenientSelector = `${tagName}[name="${parsedElement.getAttribute('name')}"]`;
+                targetElement = document.querySelector(lenientSelector);
+              }
+            }
+  
+            // If still not found, try the previous methods
+            if (!targetElement && tag_id) {
+              targetElement = document.getElementById(tag_id);
+            }
+            if (!targetElement && class_names) {
+              targetElement = document.querySelector(`.${class_names.split(' ').join('.')}`);
+            }
+  
+            if (targetElement) {
+              this.improveAccessibility(targetElement, aria_label);
+            }
+          });
+        },
+  
+        improveAccessibility(element, suggestedAriaLabel) {
+          if (!element.getAttribute('aria-label') && suggestedAriaLabel) {
+            element.setAttribute('aria-label', suggestedAriaLabel);
+          }
+  
+          // Improve form controls
+          if (element.tagName === 'INPUT' || element.tagName === 'SELECT' || element.tagName === 'TEXTAREA') {
+            if (!element.getAttribute('id')) {
+              const uniqueId = `seojuice-${Math.random().toString(36).substr(2, 9)}`;
+              element.setAttribute('id', uniqueId);
+            }
+            if (!element.getAttribute('aria-label')) {
+              element.setAttribute('aria-label', suggestedAriaLabel || element.placeholder || element.name || 'Input field');
+            }
+          }
+  
+          // Improve links
+          if (element.tagName === 'A' && !element.getAttribute('aria-label')) {
+            element.setAttribute('aria-label', suggestedAriaLabel || 'Link');
+          }
+  
+          // Improve buttons
+          if (element.tagName === 'BUTTON' && !element.getAttribute('aria-label')) {
+            element.setAttribute('aria-label', suggestedAriaLabel || 'Button');
+          }
+        }
+      };
+  
+      function registerListeners() {
+        if (typeof window === 'undefined') return;
+        if (typeof window.SEOJuice != 'undefined') return;
+  
+        let currentPath;
+  
+        function handleRouteChange() {
+          // Only trigger if the path has actually changed
+          if (currentPath !== window.location.pathname) {
+            currentPath = window.location.pathname;
+            window.loadedSeojuice = false;
+  
+            // Wait for the DOM to stabilize after route change
+            setTimeout(() => {
+              if (document.readyState === 'complete') {
+                SEOJuice.init();
+              } else {
+                window.addEventListener('load', SEOJuice.init.bind(SEOJuice));
+              }
+            }, 250);
+          }
+        }
+  
+        // Handle client-side navigation
+        const pushState = history.pushState;
+        history.pushState = function() {
+          pushState.apply(this, arguments);
+          handleRouteChange();
+        };
+  
+        // Handle browser back/forward
+        window.addEventListener("popstate", handleRouteChange);
+  
+        // Handle initial load and prerender cases
+        if (document.visibilityState === "prerender") {
+          document.addEventListener("visibilitychange", function() {
+            if (!currentPath && document.visibilityState === "visible") {
+              handleRouteChange();
+            }
+          });
+        } else {
+          handleRouteChange();
+        }
+      }
+  
+      registerListeners();
+  
+      setTimeout(() => {
+          SEOJuice.init();
+      }, 2000);
+  }
+  

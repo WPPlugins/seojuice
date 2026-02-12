@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.11
+Stable tag: 2.0.12
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -124,6 +124,25 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.0.12 =
+* Fix: HTML response detection now correctly skips non-HTML content types
+* Fix: REST API rate limiting no longer counts valid requests against the limit
+* Fix: SSR mode no longer makes a redundant API call for tracking flags
+* Fix: Structured data injection appends instead of overwriting existing JSON-LD
+* Fix: Content area reinsertion uses position-based replacement for accuracy
+* Fix: Activation hook now correctly stores the current plugin version
+* Fix: Connection flow indentation and code consistency
+* Improvement: Refactored meta tag injection to reduce code duplication
+* Improvement: Added API response schema validation
+* Improvement: REST permission callback returns WP_Error with proper HTTP codes
+* Improvement: Added pagination to SEOJuice Articles admin tab
+* Improvement: Added Rank Math and SEOPress meta description support for auto-publish
+* Improvement: Cached admin cache count query to avoid repeated DB lookups
+* Improvement: Extracted cache plugin name map to shared helper
+* Security: Origin header now required for WordPress connection handshake
+* New: uninstall.php cleans up all plugin data on deletion
+* Removed: Dead cache compatibility stub functions that did nothing
 
 = 2.0.11 =
 * Expanded content detection for 15+ page builders (Divi, WPBakery, Beaver Builder, Oxygen, Bricks, Thrive, Brizy, Breakdance)
