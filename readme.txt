@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.12
+Stable tag: 2.0.13
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,11 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.13 =
+* New: Server-side bot detection — tracks AI crawlers (GPTBot, ClaudeBot, PerplexityBot, etc.) that don't execute JavaScript
+* New: Non-blocking pixel tracking call on bot visits for zero page-load impact
+* New: 5-minute deduplication window prevents double-counting when both JS and pixel fire
+
 = 2.0.12 =
 * Fix: HTML response detection now correctly skips non-HTML content types
 * Fix: REST API rate limiting no longer counts valid requests against the limit
@@ -225,6 +230,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.13 =
+Server-side bot tracking: AI crawlers that skip JavaScript are now tracked automatically with zero performance impact.
 
 = 2.0.11 =
 Improved compatibility: SSR now works with 15+ page builders and popular themes.

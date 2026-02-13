@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.12
+Version: 2.0.13
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.12';
+const SEOJUICE_PLUGIN_VERSION = '2.0.13';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -20,6 +20,29 @@ const SEOJUICE_MODE_SSR = 'ssr';
 const SEOJUICE_MODE_SNIPPET = 'snippet';
 const SEOJUICE_JS_SOURCE_CDN = 'cdn';
 const SEOJUICE_JS_SOURCE_LOCAL = 'local';
+
+// Keep in sync with seojuice/utils/analytics.py
+const SEOJUICE_AI_BOTS = array(
+    'gptbot', 'claudebot', 'anthropic', 'perplexitybot', 'gemini', 'qwern',
+    'llama', 'chatgpt-user', 'cohere', 'openai', 'ai2bot', 'omgilibot',
+    'diffbot', 'applebot-extended', 'facebookbot', 'meta-externalagent',
+    'ccbot', 'google-extended', 'bytespider', 'amazonbot', 'youbot',
+    'oai-searchbot', 'timpibot', 'kangaroobot', 'quillbot', 'promptingbot',
+    'imagesiftbot', 'webz.io', 'mistralai', 'duckassistbot', 'amazonadbot',
+);
+
+const SEOJUICE_SEARCH_BOTS = array(
+    'googlebot', 'bingbot', 'yahoo', 'duckduckbot', 'baiduspider',
+    'yandexbot', 'slurp', 'teoma', 'alexa', 'ia_archiver', 'applebot',
+    'storebot-google', 'yadirectfetcher', 'yandexrenderresourcesbot',
+    'baiduspider-render', 'google-read-aloud', 'google-adwords',
+);
+
+const SEOJUICE_SOCIAL_BOTS = array(
+    'facebookexternalhit', 'twitterbot', 'linkedinbot', 'instagrambot',
+    'pinterestbot', 'tiktok', 'snapchat', 'whatsapp', 'telegrambot',
+    'slackbot', 'discordbot', 'bytedance', 'meta-externalads', 'hubspot',
+);
 
 register_activation_hook(__FILE__, 'seojuice_activate');
 register_deactivation_hook(__FILE__, 'seojuice_deactivate');
@@ -86,11 +109,97 @@ function seojuice_has_cache_plugin(): bool {
     return !empty(seojuice_get_active_cache_plugins());
 }
 
+function seojuice_detect_bot(string $user_agent): array {
+    $ua_lower = strtolower($user_agent);
+
+    foreach (SEOJUICE_SEARCH_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'search');
+        }
+    }
+
+    foreach (SEOJUICE_AI_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'ai');
+        }
+    }
+
+    foreach (SEOJUICE_SOCIAL_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'social');
+        }
+    }
+
+    $generic_keywords = array('bot', 'crawler', 'spider', 'scraper');
+    foreach ($generic_keywords as $keyword) {
+        if (strpos($ua_lower, $keyword) !== false) {
+            return array('is_bot' => true, 'category' => 'other');
+        }
+    }
+
+    return array('is_bot' => false, 'category' => null);
+}
+
+function seojuice_track_bot_visit(): void {
+    if (is_admin() || wp_doing_ajax() || defined('REST_REQUEST') || is_feed()) {
+        return;
+    }
+
+    if (current_user_can('edit_posts')) {
+        return;
+    }
+
+    $user_agent = isset($_SERVER['HTTP_USER_AGENT'])
+        ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT']))
+        : '';
+
+    if (empty($user_agent)) {
+        return;
+    }
+
+    $detection = seojuice_detect_bot($user_agent);
+    if (!$detection['is_bot']) {
+        return;
+    }
+
+    $current_url = seojuice_get_current_url();
+    if (!seojuice_is_valid_content_url($current_url)) {
+        return;
+    }
+
+    $pixel_url = SEOJUICE_API_BASE . '/pixel?' . http_build_query(array('url' => $current_url));
+
+    $headers = array(
+        'User-Agent' => $user_agent,
+    );
+
+    $referer = isset($_SERVER['HTTP_REFERER'])
+        ? sanitize_url(wp_unslash($_SERVER['HTTP_REFERER']))
+        : '';
+    if (!empty($referer)) {
+        $headers['Referer'] = $referer;
+    }
+
+    $client_ip = isset($_SERVER['REMOTE_ADDR'])
+        ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR']))
+        : '';
+    if (!empty($client_ip)) {
+        $headers['X-Forwarded-For'] = $client_ip;
+    }
+
+    wp_remote_get($pixel_url, array(
+        'blocking' => false,
+        'timeout' => 0.01,
+        'headers' => $headers,
+    ));
+}
+
 function seojuice_init(): void {
     $mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
-    
+
     add_action('wp_enqueue_scripts', 'seojuice_enqueue_tracking_script');
-    
+    add_action('template_redirect', 'seojuice_track_bot_visit', 0);
+
     if ($mode === SEOJUICE_MODE_SSR) {
         add_action('template_redirect', 'seojuice_start_output_buffer', 1);
     }
