@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.0.13
+Version: 2.0.14
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,7 +12,7 @@ Requires PHP: 7.4
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.0.13';
+const SEOJUICE_PLUGIN_VERSION = '2.0.14';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -1381,6 +1381,33 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_get_posts',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
+
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_get_post',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'is_numeric'),
+        ),
+    ));
+
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)', array(
+        'methods' => 'PUT',
+        'callback' => 'seojuice_rest_update_post',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'is_numeric'),
+        ),
+    ));
+
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)', array(
+        'methods' => 'DELETE',
+        'callback' => 'seojuice_rest_delete_post',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'is_numeric'),
+        ),
+    ));
 }
 add_action('rest_api_init', 'seojuice_register_rest_routes');
 
@@ -1577,6 +1604,200 @@ function seojuice_rest_get_posts($request) {
         return new WP_REST_Response(array(
             'success' => false,
             'message' => 'Failed to retrieve posts',
+        ), 500);
+    }
+}
+
+/**
+ * Fetch a post that was published by SEOJuice.
+ * Returns WP_Post on success, WP_REST_Response error on failure.
+ *
+ * @param int $post_id WordPress post ID.
+ * @return WP_Post|WP_REST_Response
+ */
+function seojuice_get_owned_post(int $post_id) {
+    $post = get_post($post_id);
+
+    if (!$post instanceof WP_Post) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    if ($post->post_status === 'trash') {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    $is_owned = get_post_meta($post_id, '_seojuice_published', true);
+    if (!$is_owned) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    return $post;
+}
+
+function seojuice_rest_get_post($request) {
+    try {
+        $post_id = intval($request->get_param('id'));
+        $post = seojuice_get_owned_post($post_id);
+
+        if ($post instanceof WP_REST_Response) {
+            return $post;
+        }
+
+        $keywords_meta = get_post_meta($post_id, '_seojuice_keywords', true);
+        $keywords = json_decode($keywords_meta ?: '[]', true);
+        if (!is_array($keywords)) {
+            $keywords = array();
+        }
+
+        return new WP_REST_Response(array(
+            'id' => $post->ID,
+            'title' => $post->post_title,
+            'status' => $post->post_status,
+            'url' => get_permalink($post->ID),
+            'edit_url' => get_edit_post_link($post->ID, 'raw'),
+            'published_date' => get_post_meta($post_id, '_seojuice_published_date', true),
+            'keywords' => $keywords,
+            'suggestion_id' => get_post_meta($post_id, '_seojuice_suggestion_id', true),
+            'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true),
+        ), 200);
+
+    } catch (Exception $e) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
+        error_log('SEOJuice: Get post error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Failed to retrieve post',
+        ), 500);
+    }
+}
+
+function seojuice_backup_post(WP_Post $post) {
+    $post_id = $post->ID;
+    $backup = array(
+        'title' => $post->post_title,
+        'content' => $post->post_content,
+        'status' => $post->post_status,
+        'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true),
+        'keywords' => json_decode(get_post_meta($post_id, '_seojuice_keywords', true) ?: '[]', true),
+        'backed_up_at' => gmdate('c'),
+    );
+    update_post_meta($post_id, '_seojuice_backup', wp_json_encode($backup));
+}
+
+function seojuice_rest_update_post($request) {
+    try {
+        $post_id = intval($request->get_param('id'));
+        $post = seojuice_get_owned_post($post_id);
+
+        if ($post instanceof WP_REST_Response) {
+            return $post;
+        }
+
+        seojuice_backup_post($post);
+
+        $params = $request->get_json_params();
+        $post_data = array('ID' => $post_id);
+        $has_update = false;
+
+        if (isset($params['title'])) {
+            $post_data['post_title'] = sanitize_text_field($params['title']);
+            $has_update = true;
+        }
+
+        if (isset($params['content'])) {
+            $post_data['post_content'] = wp_kses_post($params['content']);
+            $has_update = true;
+        }
+
+        if (isset($params['status'])) {
+            $allowed_statuses = array('draft', 'pending', 'publish');
+            if (in_array($params['status'], $allowed_statuses, true)) {
+                $post_data['post_status'] = $params['status'];
+                $has_update = true;
+            }
+        }
+
+        if ($has_update) {
+            $result = wp_update_post($post_data, true);
+            if (is_wp_error($result)) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
+                error_log('SEOJuice: Failed to update post ' . $post_id . ' - ' . $result->get_error_message());
+                return new WP_REST_Response(array(
+                    'success' => false,
+                    'message' => 'Failed to update post',
+                ), 500);
+            }
+        }
+
+        if (isset($params['meta_description'])) {
+            $meta = sanitize_text_field($params['meta_description']);
+            update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
+            update_post_meta($post_id, '_aioseop_description', $meta);
+            update_post_meta($post_id, 'rank_math_description', $meta);
+            update_post_meta($post_id, '_seopress_titles_desc', $meta);
+        }
+
+        if (isset($params['keywords']) && is_array($params['keywords'])) {
+            update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($params['keywords']));
+        }
+
+        return new WP_REST_Response(array(
+            'success' => true,
+            'post_id' => $post_id,
+            'post_url' => get_permalink($post_id),
+            'edit_url' => get_edit_post_link($post_id, 'raw'),
+        ), 200);
+
+    } catch (Exception $e) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
+        error_log('SEOJuice: Update post error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Failed to update post',
+        ), 500);
+    }
+}
+
+function seojuice_rest_delete_post($request) {
+    try {
+        $post_id = intval($request->get_param('id'));
+        $post = seojuice_get_owned_post($post_id);
+
+        if ($post instanceof WP_REST_Response) {
+            return $post;
+        }
+
+        seojuice_backup_post($post);
+
+        $result = wp_trash_post($post_id);
+
+        if (!$result) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Failed to trash post',
+            ), 500);
+        }
+
+        return new WP_REST_Response(array(
+            'success' => true,
+            'post_id' => $post_id,
+        ), 200);
+
+    } catch (Exception $e) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
+        error_log('SEOJuice: Delete post error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Failed to trash post',
         ), 500);
     }
 }

@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.13
+Stable tag: 2.0.14
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -125,6 +125,10 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.0.14 =
+* New: REST API endpoints for individual post management (GET, UPDATE, DELETE)
+* Improvement: Update post title, content, status, meta description, and keywords via API
+
 = 2.0.13 =
 * New: Server-side bot detection — tracks AI crawlers (GPTBot, ClaudeBot, PerplexityBot, etc.) that don't execute JavaScript
 * New: Non-blocking pixel tracking call on bot visits for zero page-load impact
@@ -230,6 +234,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.0.14 =
+Post management API: Update or delete auto-published articles remotely with pre-modification backups for safety.
 
 = 2.0.13 =
 Server-side bot tracking: AI crawlers that skip JavaScript are now tracked automatically with zero performance impact.
