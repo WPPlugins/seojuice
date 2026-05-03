@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.0.14
+Stable tag: 2.1.0
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
@@ -124,6 +124,10 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.1.0 =
+* New: Approved content edits from your SEOJuice dashboard now apply automatically on page render
+* Improvement: Better recognition of AI, search, and social crawlers for more accurate visibility tracking
 
 = 2.0.14 =
 * New: REST API endpoints for individual post management (GET, UPDATE, DELETE)
