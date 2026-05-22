@@ -1,9 +1,9 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.1.0
+Stable tag: 2.1.1
 Requires at least: 5.0
-Tested up to: 6.9
+Tested up to: 7.0
 Requires PHP: 7.4
 License: GPLv2
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -125,6 +125,12 @@ This plugin connects to SEOJuice services:
 
 == Changelog ==
 
+= 2.1.1 =
+* Security: Connect endpoint now requires a one-time pairing token issued by the SEOJuice dashboard. Prevents a previously possible scenario where a public connect request could disrupt an active integration.
+* Reliability: Two-layer duplicate-publish prevention — short-TTL idempotency key cache plus existing `_seojuice_suggestion_id` post-meta lookup. Network blips, timeouts, and retries no longer result in duplicate published articles.
+* Improvement: Publish endpoint accepts `X-SEOJuice-Idempotency-Key` header for explicit retry coordination with the SEOJuice publish pipeline.
+* Compatibility: Confirmed against WordPress 7.0.
+
 = 2.1.0 =
 * New: Approved content edits from your SEOJuice dashboard now apply automatically on page render
 * Improvement: Better recognition of AI, search, and social crawlers for more accurate visibility tracking
@@ -238,6 +244,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.1.1 =
+Security + reliability: pairing-token connect handshake prevents stranger-induced disconnects; two-layer idempotency prevents duplicate published articles on network blips. Recommended upgrade for all auto-publish users.
 
 = 2.0.14 =
 Post management API: Update or delete auto-published articles remotely with pre-modification backups for safety.

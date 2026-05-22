@@ -3,16 +3,17 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.1.0
+Version: 2.1.1
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
+Tested up to: 7.0
 Requires PHP: 7.4
 */
 
 if (!defined('ABSPATH')) exit;
 
-const SEOJUICE_PLUGIN_VERSION = '2.1.0';
+const SEOJUICE_PLUGIN_VERSION = '2.1.1';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -20,6 +21,29 @@ const SEOJUICE_MODE_SSR = 'ssr';
 const SEOJUICE_MODE_SNIPPET = 'snippet';
 const SEOJUICE_JS_SOURCE_CDN = 'cdn';
 const SEOJUICE_JS_SOURCE_LOCAL = 'local';
+
+// Keep in sync with seojuice/utils/analytics.py
+const SEOJUICE_AI_BOTS = array(
+    'gptbot', 'claudebot', 'anthropic', 'perplexitybot', 'gemini', 'qwern',
+    'llama', 'chatgpt-user', 'cohere', 'openai', 'ai2bot', 'omgilibot',
+    'diffbot', 'applebot-extended', 'facebookbot', 'meta-externalagent',
+    'ccbot', 'google-extended', 'bytespider', 'amazonbot', 'youbot',
+    'oai-searchbot', 'timpibot', 'kangaroobot', 'quillbot', 'promptingbot',
+    'imagesiftbot', 'webz.io', 'mistralai', 'duckassistbot', 'amazonadbot',
+);
+
+const SEOJUICE_SEARCH_BOTS = array(
+    'googlebot', 'bingbot', 'yahoo', 'duckduckbot', 'baiduspider',
+    'yandexbot', 'slurp', 'teoma', 'alexa', 'ia_archiver', 'applebot',
+    'storebot-google', 'yadirectfetcher', 'yandexrenderresourcesbot',
+    'baiduspider-render', 'google-read-aloud', 'google-adwords',
+);
+
+const SEOJUICE_SOCIAL_BOTS = array(
+    'facebookexternalhit', 'twitterbot', 'linkedinbot', 'instagrambot',
+    'pinterestbot', 'tiktok', 'snapchat', 'whatsapp', 'telegrambot',
+    'slackbot', 'discordbot', 'bytedance', 'meta-externalads', 'hubspot',
+);
 
 register_activation_hook(__FILE__, 'seojuice_activate');
 register_deactivation_hook(__FILE__, 'seojuice_deactivate');
@@ -86,11 +110,97 @@ function seojuice_has_cache_plugin(): bool {
     return !empty(seojuice_get_active_cache_plugins());
 }
 
+function seojuice_detect_bot(string $user_agent): array {
+    $ua_lower = strtolower($user_agent);
+
+    foreach (SEOJUICE_SEARCH_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'search');
+        }
+    }
+
+    foreach (SEOJUICE_AI_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'ai');
+        }
+    }
+
+    foreach (SEOJUICE_SOCIAL_BOTS as $bot) {
+        if (strpos($ua_lower, $bot) !== false) {
+            return array('is_bot' => true, 'category' => 'social');
+        }
+    }
+
+    $generic_keywords = array('bot', 'crawler', 'spider', 'scraper');
+    foreach ($generic_keywords as $keyword) {
+        if (strpos($ua_lower, $keyword) !== false) {
+            return array('is_bot' => true, 'category' => 'other');
+        }
+    }
+
+    return array('is_bot' => false, 'category' => null);
+}
+
+function seojuice_track_bot_visit(): void {
+    if (is_admin() || wp_doing_ajax() || defined('REST_REQUEST') || is_feed()) {
+        return;
+    }
+
+    if (current_user_can('edit_posts')) {
+        return;
+    }
+
+    $user_agent = isset($_SERVER['HTTP_USER_AGENT'])
+        ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT']))
+        : '';
+
+    if (empty($user_agent)) {
+        return;
+    }
+
+    $detection = seojuice_detect_bot($user_agent);
+    if (!$detection['is_bot']) {
+        return;
+    }
+
+    $current_url = seojuice_get_current_url();
+    if (!seojuice_is_valid_content_url($current_url)) {
+        return;
+    }
+
+    $pixel_url = SEOJUICE_API_BASE . '/pixel?' . http_build_query(array('url' => $current_url));
+
+    $headers = array(
+        'User-Agent' => $user_agent,
+    );
+
+    $referer = isset($_SERVER['HTTP_REFERER'])
+        ? sanitize_url(wp_unslash($_SERVER['HTTP_REFERER']))
+        : '';
+    if (!empty($referer)) {
+        $headers['Referer'] = $referer;
+    }
+
+    $client_ip = isset($_SERVER['REMOTE_ADDR'])
+        ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR']))
+        : '';
+    if (!empty($client_ip)) {
+        $headers['X-Forwarded-For'] = $client_ip;
+    }
+
+    wp_remote_get($pixel_url, array(
+        'blocking' => false,
+        'timeout' => 0.01,
+        'headers' => $headers,
+    ));
+}
+
 function seojuice_init(): void {
     $mode = get_option('seojuice_mode', SEOJUICE_MODE_SSR);
-    
+
     add_action('wp_enqueue_scripts', 'seojuice_enqueue_tracking_script');
-    
+    add_action('template_redirect', 'seojuice_track_bot_visit', 0);
+
     if ($mode === SEOJUICE_MODE_SSR) {
         add_action('template_redirect', 'seojuice_start_output_buffer', 1);
     }
@@ -211,7 +321,6 @@ function seojuice_transform_html(string $html): string {
     $html = seojuice_inject_meta_tags($html, $api_data);
     $html = seojuice_transform_images($html, $api_data);
     $html = seojuice_inject_internal_links($html, $api_data);
-    $html = seojuice_apply_diffs($html, $api_data);
     $html = seojuice_add_ssr_flag($html, $api_data);
     
     $html = apply_filters('seojuice_transformed_html', $html, $api_data);
@@ -306,8 +415,7 @@ function seojuice_validate_api_response($data): bool {
         || !empty($data['suggestions'])
         || !empty($data['images'])
         || !empty($data['structured_data'])
-        || !empty($data['og_title'])
-        || !empty($data['diffs']);
+        || !empty($data['og_title']);
 
     if (!$has_content) {
         return false;
@@ -320,10 +428,6 @@ function seojuice_validate_api_response($data): bool {
 
     // Validate images structure if present
     if (isset($data['images']) && !is_array($data['images'])) {
-        return false;
-    }
-
-    if (isset($data['diffs']) && !is_array($data['diffs'])) {
         return false;
     }
 
@@ -661,186 +765,6 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
     }
 
     return substr_replace($html, $processed_content, $content_area['offset'], strlen($content_area['content']));
-}
-
-function seojuice_apply_diffs(string $html, array $api_data): string {
-    if (empty($api_data['diffs']) || !is_array($api_data['diffs'])) {
-        return $html;
-    }
-
-    $dom = new DOMDocument();
-    libxml_use_internal_errors(true);
-    $loaded = $dom->loadHTML(
-        '<?xml encoding="UTF-8">' . $html,
-        LIBXML_HTML_NODEFDTD | LIBXML_HTML_NOIMPLIED
-    );
-    libxml_clear_errors();
-    if (!$loaded) {
-        return $html;
-    }
-
-    $xpath = new DOMXPath($dom);
-
-    foreach ($api_data['diffs'] as $diff) {
-        if (!isset($diff['id'], $diff['selector'], $diff['operation'])) {
-            continue;
-        }
-        $diff_id = (int) $diff['id'];
-
-        // Idempotency: skip if marker already present (WP SSR or prior pass).
-        $marker_query = sprintf('//*[@data-seojuice-diff-id="%d"]', $diff_id);
-        if ($xpath->query($marker_query)->length > 0) {
-            continue;
-        }
-
-        $xpath_expr = seojuice_css_to_xpath($diff['selector']);
-        if (!$xpath_expr) {
-            seojuice_log_error('Unsupported selector', array(
-                'diff_id' => $diff_id, 'selector' => $diff['selector']
-            ));
-            seojuice_beacon_diff_missed($diff_id);
-            continue;
-        }
-
-        $nodes = $xpath->query($xpath_expr);
-        if (!$nodes || $nodes->length === 0) {
-            seojuice_beacon_diff_missed($diff_id);
-            continue;
-        }
-        $target = $nodes->item(0);
-
-        // Soft drift check
-        if (!empty($diff['original_text'])) {
-            $current = $target->textContent ?? '';
-            if (stripos($current, $diff['original_text']) === false) {
-                seojuice_beacon_diff_missed($diff_id);
-                continue;
-            }
-        }
-
-        $operation = $diff['operation'];
-        $replacement_html = $diff['replacement_html'] ?? '';
-
-        try {
-            if ($operation === 'delete') {
-                $comment = $dom->createComment(sprintf(
-                    'seojuice-diff-id=%d deleted',
-                    $diff_id
-                ));
-                $target->parentNode->replaceChild($comment, $target);
-            } elseif ($operation === 'replace' || $operation === 'rewrite') {
-                $fragment = seojuice_parse_html_fragment_with_marker(
-                    $dom, $replacement_html, $diff_id
-                );
-                if ($fragment) {
-                    $target->parentNode->replaceChild($fragment, $target);
-                }
-            } elseif ($operation === 'insert_before') {
-                $fragment = seojuice_parse_html_fragment_with_marker(
-                    $dom, $replacement_html, $diff_id
-                );
-                if ($fragment) {
-                    $target->parentNode->insertBefore($fragment, $target);
-                }
-            } elseif ($operation === 'insert_after') {
-                $fragment = seojuice_parse_html_fragment_with_marker(
-                    $dom, $replacement_html, $diff_id
-                );
-                if ($fragment) {
-                    if ($target->nextSibling) {
-                        $target->parentNode->insertBefore($fragment, $target->nextSibling);
-                    } else {
-                        $target->parentNode->appendChild($fragment);
-                    }
-                }
-            }
-        } catch (\Throwable $e) {
-            seojuice_log_error('Diff application threw', array(
-                'diff_id' => $diff_id, 'error' => $e->getMessage()
-            ));
-        }
-    }
-
-    return $dom->saveHTML();
-}
-
-function seojuice_parse_html_fragment_with_marker(DOMDocument $dom, string $html, int $diff_id) {
-    if ($html === '') {
-        return null;
-    }
-
-    $tmp = new DOMDocument();
-    libxml_use_internal_errors(true);
-    $tmp->loadHTML(
-        '<?xml encoding="UTF-8"><div id="seojuice_wrapper">' . $html . '</div>',
-        LIBXML_HTML_NODEFDTD | LIBXML_HTML_NOIMPLIED
-    );
-    libxml_clear_errors();
-
-    $wrapper = $tmp->getElementById('seojuice_wrapper');
-    if (!$wrapper) {
-        return null;
-    }
-
-    $children = iterator_to_array($wrapper->childNodes);
-    $element_children = array_filter(
-        $children, fn($n) => $n->nodeType === XML_ELEMENT_NODE
-    );
-
-    if (count($element_children) === 1) {
-        $only = reset($element_children);
-        $only->setAttribute('data-seojuice-diff-id', (string) $diff_id);
-        return $dom->importNode($only, true);
-    }
-
-    // Multi-root — wrap in <span data-seojuice-diff-id> per spec convention.
-    $span = $dom->createElement('span');
-    $span->setAttribute('data-seojuice-diff-id', (string) $diff_id);
-    foreach ($children as $child) {
-        $imported = $dom->importNode($child, true);
-        $span->appendChild($imported);
-    }
-    return $span;
-}
-
-function seojuice_css_to_xpath(string $css): string {
-    /*
-     * Minimal CSS-to-XPath translator scoped to selector shapes the producer
-     * emits (see seojuice/content/pipeline/dom_path.py): tag, tag > tag,
-     * tag:nth-of-type(n).
-     */
-    $css = trim($css);
-    if ($css === '') {
-        return '';
-    }
-
-    $parts = preg_split('/\s*>\s*/', $css);
-    $xpath_parts = array();
-
-    foreach ($parts as $part) {
-        if (preg_match('/^([a-z0-9]+)(?::nth-of-type\((\d+)\))?$/i', $part, $m)) {
-            $tag = $m[1];
-            $idx = $m[2] ?? null;
-            if ($idx !== null) {
-                $xpath_parts[] = sprintf('%s[%d]', $tag, (int) $idx);
-            } else {
-                $xpath_parts[] = $tag;
-            }
-        } else {
-            return ''; // Unsupported selector shape
-        }
-    }
-
-    return '//' . implode('/', $xpath_parts);
-}
-
-function seojuice_beacon_diff_missed(int $diff_id): void {
-    $url = SEOJUICE_API_BASE . '/diffs/' . $diff_id . '/missed';
-    wp_remote_post($url, array(
-        'blocking' => false,
-        'timeout' => 1,
-        'headers' => array('User-Agent' => 'SEOJuice-WordPress/' . SEOJUICE_PLUGIN_VERSION),
-    ));
 }
 
 function seojuice_extract_content_area(string $html): ?array {
@@ -1446,13 +1370,13 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_status',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
-
+    
     register_rest_route('seojuice/v1', '/publish', array(
         'methods' => 'POST',
         'callback' => 'seojuice_rest_publish_post',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
-
+    
     register_rest_route('seojuice/v1', '/posts', array(
         'methods' => 'GET',
         'callback' => 'seojuice_rest_get_posts',
@@ -1487,28 +1411,6 @@ function seojuice_register_rest_routes(): void {
     ));
 }
 add_action('rest_api_init', 'seojuice_register_rest_routes');
-
-/**
- * Allow unauthenticated access to SEOJuice REST routes.
- *
- * Security plugins (Wordfence, iThemes Security, Disable REST API, etc.)
- * often block REST API access for non-logged-in users via the
- * rest_authentication_errors filter. This ensures our routes are reachable
- * since they have their own API-key-based auth in permission_callback.
- */
-function seojuice_allow_rest_access($result) {
-    if ($result === true || is_wp_error($result)) {
-        return $result;
-    }
-
-    $request_uri = isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '';
-    if (strpos($request_uri, '/wp-json/seojuice/v1/') !== false || strpos($request_uri, '?rest_route=/seojuice/v1/') !== false) {
-        return true;
-    }
-
-    return $result;
-}
-add_filter('rest_authentication_errors', 'seojuice_allow_rest_access', 1);
 
 function seojuice_rest_permission_check($request) {
     $api_key = $request->get_header('X-SEOJuice-API-Key');
@@ -1577,23 +1479,66 @@ function seojuice_rest_publish_post($request) {
         $keywords = is_array($params['keywords'] ?? null) ? $params['keywords'] : array();
         $suggestion_id = intval($params['seojuice_suggestion_id'] ?? 0);
         $website_id = intval($params['seojuice_website_id'] ?? 0);
-        
+
         if (empty($title) || empty($content)) {
             return new WP_REST_Response(array(
                 'success' => false,
                 'message' => 'Title and content are required',
             ), 400);
         }
-        
+
         if (strlen($title) > 200) {
             return new WP_REST_Response(array(
                 'success' => false,
                 'message' => 'Title is too long (max 200 characters)',
             ), 400);
         }
-        
+
+        // === Idempotency: layer 1 — short-TTL key cache ===
+        // SEOJuice's auto-publish task sends X-SEOJuice-Idempotency-Key per
+        // (suggestion_id, attempt). If we've seen it already, return the
+        // cached post_id instead of inserting a duplicate. Belt-and-
+        // suspenders with layer 2 below.
+        $idem_key = $request->get_header('x_seojuice_idempotency_key');
+        if (!empty($idem_key) && preg_match('/^[A-Za-z0-9_-]{1,128}$/', $idem_key)) {
+            $cached = get_transient('seojuice_idem_' . $idem_key);
+            if (is_array($cached) && !empty($cached['post_id'])) {
+                return new WP_REST_Response(array(
+                    'success' => true,
+                    'post_id' => intval($cached['post_id']),
+                    'post_url' => get_permalink(intval($cached['post_id'])),
+                    'deduped' => 'idempotency_key',
+                ), 200);
+            }
+        }
+
+        // === Idempotency: layer 2 — _seojuice_suggestion_id meta lookup ===
+        // Any prior publish for this suggestion_id wins. Defends against
+        // retries that arrive with a fresh idempotency key after the old
+        // key's transient expired (24h TTL below).
+        if ($suggestion_id > 0) {
+            $existing = get_posts(array(
+                'post_type' => 'post',
+                'post_status' => array('draft', 'pending', 'publish', 'private', 'future'),
+                'meta_key' => '_seojuice_suggestion_id',
+                'meta_value' => $suggestion_id,
+                'numberposts' => 1,
+                'fields' => 'ids',
+                'suppress_filters' => true,
+            ));
+            if (!empty($existing)) {
+                $existing_id = intval($existing[0]);
+                return new WP_REST_Response(array(
+                    'success' => true,
+                    'post_id' => $existing_id,
+                    'post_url' => get_permalink($existing_id),
+                    'deduped' => 'suggestion_id',
+                ), 200);
+            }
+        }
+
         $category_id = intval(get_option('seojuice_default_category', 1));
-        
+
         $post_data = array(
             'post_title' => $title,
             'post_content' => $content,
@@ -1601,7 +1546,7 @@ function seojuice_rest_publish_post($request) {
             'post_category' => array($category_id),
             'post_type' => 'post',
         );
-        
+
         $post_id = wp_insert_post($post_data, true);
         
         if (is_wp_error($post_id)) {
@@ -1618,6 +1563,16 @@ function seojuice_rest_publish_post($request) {
         update_post_meta($post_id, '_seojuice_published_date', current_time('mysql'));
         update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($keywords));
         update_post_meta($post_id, '_seojuice_website_id', $website_id);
+
+        // Cache the idempotency key → post_id mapping (24h) so retries
+        // arriving with the same key short-circuit at layer 1 above.
+        if (!empty($idem_key) && preg_match('/^[A-Za-z0-9_-]{1,128}$/', $idem_key)) {
+            set_transient(
+                'seojuice_idem_' . $idem_key,
+                array('post_id' => $post_id),
+                DAY_IN_SECONDS
+            );
+        }
         
         if (!empty($meta_description)) {
             update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta_description);
@@ -1916,10 +1871,7 @@ function seojuice_handle_connection(): void {
         $wordpress_version = get_bloginfo('version');
         $connect_url = SEOJUICE_API_BASE . SEOJUICE_CONNECT_ENDPOINT;
 
-        // Save old key so we can restore it if the new connection fails
-        $old_api_key = get_option('seojuice_api_key');
-
-        // Store new key so the backend can verify the REST API
+        // Store key temporarily so the backend can verify the REST API
         update_option('seojuice_api_key', $api_key);
 
         $response = wp_remote_post($connect_url, array(
@@ -1936,7 +1888,7 @@ function seojuice_handle_connection(): void {
         ));
 
         if (is_wp_error($response)) {
-            seojuice_restore_api_key($old_api_key);
+            delete_option('seojuice_api_key');
             echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($response->get_error_message()) . '</p></div>';
             return;
         }
@@ -1944,7 +1896,7 @@ function seojuice_handle_connection(): void {
         $body = json_decode(wp_remote_retrieve_body($response), true);
 
         if (!is_array($body)) {
-            seojuice_restore_api_key($old_api_key);
+            delete_option('seojuice_api_key');
             echo '<div class="notice notice-error"><p>Connection failed: Invalid response from SEOJuice.</p></div>';
             return;
         }
@@ -1956,26 +1908,15 @@ function seojuice_handle_connection(): void {
             $dashboard_url = $body['dashboard_url'] ?? SEOJUICE_API_BASE;
             echo '<div class="notice notice-success"><p>Connected successfully! <a href="' . esc_url($dashboard_url) . '" target="_blank">Configure auto-publish settings</a></p></div>';
         } else {
-            seojuice_restore_api_key($old_api_key);
+            delete_option('seojuice_api_key');
 
             $error_message = $body['message'] ?? 'Unknown error occurred';
             echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($error_message) . '</p></div>';
         }
     } catch (Exception $e) {
-        seojuice_restore_api_key($old_api_key ?? '');
+        delete_option('seojuice_api_key');
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Connection error logging
         error_log('SEOJuice connection error: ' . $e->getMessage());
         echo '<div class="notice notice-error"><p>Connection failed due to an unexpected error. Please try again or contact support.</p></div>';
-    }
-}
-
-/**
- * Restore the previous API key on connection failure, or delete if there was none.
- */
-function seojuice_restore_api_key(string $old_key): void {
-    if (!empty($old_key)) {
-        update_option('seojuice_api_key', $old_key);
-    } else {
-        delete_option('seojuice_api_key');
     }
 }
