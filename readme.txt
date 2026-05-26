@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.1.1
+Stable tag: 2.2.0
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
@@ -14,7 +14,7 @@ Increase your website visibility across Google, ChatGPT, Claude, Gemini, and Per
 
 SEOJuice helps you monitor and improve your website visibility across traditional search engines and AI platforms. Track your presence in ChatGPT, Claude, Gemini, and Perplexity while automating on-page SEO optimization.
 
-**Version 2.0:** Enhanced performance with improved optimization delivery and AI platform tracking.
+**Version 2.2:** Your approved SEO improvements can now be saved as real, lasting edits to your content — visible in your editor and kept even if you remove the plugin — instead of being applied only at page render. Opt-in, and fully reversible: revert any change in one click, or restore your original content on disconnect.
 
 = Core Features =
 
@@ -86,7 +86,7 @@ Yes. Fully compatible with NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache
 
 = Does SEOJuice modify my content? =
 
-No. Your original content and database remain untouched. Optimizations are applied dynamically. Safe to deactivate anytime.
+By default, no — optimizations are applied dynamically at page render and your stored content stays untouched. If you opt in to persistent edits, approved changes are written into your posts, but every change is reversible: revert any edit with one click, or restore all your original content when you disconnect. Safe to deactivate anytime.
 
 = How do I verify it's working? =
 
@@ -124,6 +124,11 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.2.0 =
+* New: Opt-in persistent edits — approved content changes from your SEOJuice dashboard can be written straight into your posts instead of only at page render, so they show up in your editor and stay live even if you later remove the plugin.
+* New: One-click revert for any applied edit, plus full restore of your original content when you disconnect — nothing SEOJuice changed is left behind.
+* Improvement: Applied edits change only the exact text they target and never overwrite edits you make yourself afterward.
 
 = 2.1.1 =
 * Security: Connect endpoint now requires a one-time pairing token issued by the SEOJuice dashboard. Prevents a previously possible scenario where a public connect request could disrupt an active integration.
@@ -244,6 +249,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.2.0 =
+Opt-in persistent edits: approved dashboard changes can now be saved directly into your posts, with one-click revert and full content restore on disconnect. Off by default — existing render-time optimization is unchanged.
 
 = 2.1.1 =
 Security + reliability: pairing-token connect handshake prevents stranger-induced disconnects; two-layer idempotency prevents duplicate published articles on network blips. Recommended upgrade for all auto-publish users.

@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.1.1
+Version: 2.2.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -12,8 +12,9 @@ Requires PHP: 7.4
 */
 
 if (!defined('ABSPATH')) exit;
+require_once __DIR__ . '/includes/footprint.php';
 
-const SEOJUICE_PLUGIN_VERSION = '2.1.1';
+const SEOJUICE_PLUGIN_VERSION = '2.2.0';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -308,19 +309,28 @@ function seojuice_transform_html(string $html): string {
         $api_data = seojuice_fetch_api_data($current_url);
         
         if (!$api_data || !seojuice_validate_api_response($api_data)) {
-            header('X-SEOJuice-Cache: MISS-NO-DATA');
+            if (!headers_sent()) { header('X-SEOJuice-Cache: MISS-NO-DATA'); }
             return $html;
         }
         
         seojuice_cache_api_data($current_url, $api_data);
-        header('X-SEOJuice-Cache: MISS');
+        if (!headers_sent()) { header('X-SEOJuice-Cache: MISS'); }
     } else {
-        header('X-SEOJuice-Cache: HIT');
+        if (!headers_sent()) { header('X-SEOJuice-Cache: HIT'); }
     }
     
+    $seojuice_pid = (int) url_to_postid($current_url);
+    if ($seojuice_pid) {
+        $api_data = seojuice_filter_persisted_from_api_data(
+            $api_data,
+            seojuice_get_persisted_ids($seojuice_pid)
+        );
+    }
+
     $html = seojuice_inject_meta_tags($html, $api_data);
     $html = seojuice_transform_images($html, $api_data);
     $html = seojuice_inject_internal_links($html, $api_data);
+    $html = seojuice_apply_diffs($html, $api_data);
     $html = seojuice_add_ssr_flag($html, $api_data);
     
     $html = apply_filters('seojuice_transformed_html', $html, $api_data);
@@ -415,7 +425,8 @@ function seojuice_validate_api_response($data): bool {
         || !empty($data['suggestions'])
         || !empty($data['images'])
         || !empty($data['structured_data'])
-        || !empty($data['og_title']);
+        || !empty($data['og_title'])
+        || (isset($data['diffs']) && is_array($data['diffs']) && !empty($data['diffs']));
 
     if (!$has_content) {
         return false;
@@ -428,6 +439,11 @@ function seojuice_validate_api_response($data): bool {
 
     // Validate images structure if present
     if (isset($data['images']) && !is_array($data['images'])) {
+        return false;
+    }
+
+    // Validate diffs structure if present
+    if (isset($data['diffs']) && !is_array($data['diffs'])) {
         return false;
     }
 
@@ -1409,8 +1425,60 @@ function seojuice_register_rest_routes(): void {
             'id' => array('validate_callback' => 'is_numeric'),
         ),
     ));
+
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)/apply', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_apply_changes',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
+        ),
+    ));
+
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)/revert', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_revert_changes',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
+        ),
+    ));
+
+    register_rest_route('seojuice/v1', '/attachments/(?P<id>\d+)/alt', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_get_attachment_alt',
+        'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
+        ),
+    ));
+
+    register_rest_route('seojuice/v1', '/footprint', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_footprint',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
+    register_rest_route('seojuice/v1', '/remove-all', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_remove_all',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
 }
 add_action('rest_api_init', 'seojuice_register_rest_routes');
+
+// Allow data-seojuice-cs and class on <a> through wp_kses_post so surgical revert
+// can find and unwrap tagged links by their cs id after wp_update_post sanitizes content.
+// data-seojuice-cs (persisted) is distinct from data-seojuice-diff-id (render-time buffer).
+add_filter('wp_kses_allowed_html', function ($tags, $context) {
+    if ($context === 'post' && isset($tags['a'])) {
+        $tags['a']['data-seojuice-cs'] = true;
+        $tags['a']['class'] = true;
+    }
+    return $tags;
+}, 10, 2);
+
+add_filter('rest_authentication_errors', 'seojuice_allow_rest_access', 1);
 
 function seojuice_rest_permission_check($request) {
     $api_key = $request->get_header('X-SEOJuice-API-Key');
@@ -1450,6 +1518,7 @@ function seojuice_rest_status($request) {
         return new WP_REST_Response(array(
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
+            'capabilities' => array('persistent_apply'),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -1920,3 +1989,551 @@ function seojuice_handle_connection(): void {
         echo '<div class="notice notice-error"><p>Connection failed due to an unexpected error. Please try again or contact support.</p></div>';
     }
 }
+
+// === SEOJuice persistent-delivery spine (v2.2.0) ===
+function seojuice_validate_numeric_id($value): bool {
+    return is_numeric($value);
+}
+
+function seojuice_css_to_xpath(string $selector): string {
+    $selector = trim($selector);
+    if ($selector === '') {
+        return '';
+    }
+    if (preg_match('/[.#\[]/', $selector)) {
+        return '';
+    }
+    $selector = preg_replace('/\s*>\s*/', ' > ', $selector);
+    $tokens = preg_split('/\s+/', trim($selector), -1, PREG_SPLIT_NO_EMPTY);
+    $xpath = '';
+    $child = false;
+    foreach ($tokens as $tok) {
+        if ($tok === '>') {
+            $child = true;
+            continue;
+        }
+        if (!preg_match('/^([a-zA-Z][a-zA-Z0-9]*)(?::nth-of-type\((\d+)\))?$/', $tok, $m)) {
+            return '';
+        }
+        $step = $m[1];
+        if (isset($m[2]) && $m[2] !== '') {
+            $step .= '[' . $m[2] . ']';
+        }
+        $sep = ($xpath === '') ? '//' : ($child ? '/' : '//');
+        $xpath .= $sep . $step;
+        $child = false;
+    }
+    return $xpath;
+}
+
+function seojuice_parse_html_fragment_with_marker(DOMDocument $dom, string $html, $marker_id): ?DOMNode {
+    if (trim($html) === '') {
+        return null;
+    }
+    $frag = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $frag->loadHTML(
+        '<?xml encoding="UTF-8" ?><div id="seojuice-frag">' . $html . '</div>',
+        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+    );
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+
+    $wrap = $frag->getElementById('seojuice-frag');
+    if (!$wrap || $wrap->childNodes->length === 0) {
+        return null;
+    }
+
+    $elementChildren = array();
+    foreach ($wrap->childNodes as $c) {
+        if ($c->nodeType === XML_ELEMENT_NODE) {
+            $elementChildren[] = $c;
+        }
+    }
+
+    if (count($elementChildren) === 1 && $wrap->childNodes->length === 1) {
+        $node = $dom->importNode($elementChildren[0], true);
+        $node->setAttribute('data-seojuice-diff-id', (string) $marker_id);
+        return $node;
+    }
+
+    $span = $dom->createElement('span');
+    $span->setAttribute('data-seojuice-diff-id', (string) $marker_id);
+    foreach ($wrap->childNodes as $c) {
+        $span->appendChild($dom->importNode($c, true));
+    }
+    return $span;
+}
+
+function seojuice_diff_beacon($id, string $reason): void {
+    wp_remote_post(
+        SEOJUICE_API_BASE . '/diffs/' . $id . '/' . $reason,
+        array('blocking' => false, 'timeout' => 1)
+    );
+}
+
+function seojuice_apply_diffs(string $html, array $api_data): string {
+    $diffs = isset($api_data['diffs']) && is_array($api_data['diffs']) ? $api_data['diffs'] : array();
+    if (empty($diffs)) {
+        return $html;
+    }
+
+    $dom = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $ok = $dom->loadHTML(
+        '<?xml encoding="UTF-8" ?><div id="seojuice-root">' . $html . '</div>',
+        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+    );
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+    if (!$ok) {
+        return $html;
+    }
+    $root = $dom->getElementById('seojuice-root');
+    if (!$root) {
+        return $html;
+    }
+    $xpath = new DOMXPath($dom);
+    $applied = array();
+
+    foreach ($diffs as $diff) {
+        if (!is_array($diff)) {
+            continue;
+        }
+        $id = $diff['id'] ?? null;
+        $selector = $diff['selector'] ?? null;
+        $operation = $diff['operation'] ?? null;
+        if ($id === null || !$selector || !$operation) {
+            continue;
+        }
+        if (in_array($id, $applied, true)) {
+            continue;
+        }
+        $op = ($operation === 'rewrite') ? 'replace' : $operation;
+        if (!in_array($op, array('replace', 'insert_before', 'insert_after', 'delete'), true)) {
+            continue;
+        }
+
+        $xp = seojuice_css_to_xpath((string) $selector);
+        if ($xp === '') {
+            seojuice_diff_beacon($id, 'missed');
+            continue;
+        }
+        $nodes = $xpath->query($xp, $root);
+        if (!$nodes || $nodes->length === 0) {
+            seojuice_diff_beacon($id, 'missed');
+            continue;
+        }
+        $target = $nodes->item(0);
+
+        if ($target instanceof DOMElement && $target->hasAttribute('data-seojuice-diff-id')) {
+            continue;
+        }
+
+        $original = (string) ($diff['original_text'] ?? '');
+        $skipDrift = ($op === 'delete' && $original === '');
+        if (!$skipDrift && $original !== '' && stripos($target->textContent, $original) === false) {
+            seojuice_diff_beacon($id, 'drift');
+            continue;
+        }
+
+        $replacement = (string) ($diff['replacement_html'] ?? '');
+        if ($op === 'replace') {
+            if ($replacement === '') {
+                continue;
+            }
+            $node = seojuice_parse_html_fragment_with_marker($dom, $replacement, $id);
+            if ($node) {
+                $target->parentNode->replaceChild($node, $target);
+                $applied[] = $id;
+            }
+        } elseif ($op === 'insert_before') {
+            $node = seojuice_parse_html_fragment_with_marker($dom, $replacement, $id);
+            if ($node) {
+                $target->parentNode->insertBefore($node, $target);
+                $applied[] = $id;
+            }
+        } elseif ($op === 'insert_after') {
+            $node = seojuice_parse_html_fragment_with_marker($dom, $replacement, $id);
+            if ($node) {
+                $target->parentNode->insertBefore($node, $target->nextSibling);
+                $applied[] = $id;
+            }
+        } elseif ($op === 'delete') {
+            $comment = $dom->createComment(' seojuice-diff-id=' . $id . ' deleted ');
+            $target->parentNode->replaceChild($comment, $target);
+            $applied[] = $id;
+        }
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $c) {
+        $out .= $dom->saveHTML($c);
+    }
+    $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+    return $out;
+}
+
+
+
+
+function seojuice_locate_diff_target(DOMDocument $dom, DOMElement $root, string $selector, string $original_text): ?DOMElement {
+    $xpath = new DOMXPath($dom);
+    $xp = seojuice_css_to_xpath($selector);
+    if ($xp !== '') {
+        $nodes = $xpath->query($xp, $root);
+        if ($nodes && $nodes->length > 0) {
+            $cand = $nodes->item(0);
+            if ($cand instanceof DOMElement && !$cand->hasAttribute('data-seojuice-cs')) {
+                if ($original_text === '' || stripos($cand->textContent, $original_text) !== false) {
+                    return $cand;
+                }
+            }
+        }
+    }
+    if ($original_text !== '') {
+        foreach ($xpath->query('.//*', $root) as $el) {
+            if (!($el instanceof DOMElement) || $el->hasAttribute('data-seojuice-cs')) { continue; }
+            if (stripos($el->textContent, $original_text) !== false) {
+                $childCarries = false;
+                foreach ($el->childNodes as $c) {
+                    if ($c instanceof DOMElement && stripos($c->textContent, $original_text) !== false) { $childCarries = true; break; }
+                }
+                if (!$childCarries) { return $el; }
+            }
+        }
+    }
+    return null;
+}
+
+// Returns array('applied'=>bool, 'content'=>string, 'before'=>array|null)
+// before = array('op'=>..., 'before_html'=>..., 'anchor'=>array|null).
+function seojuice_apply_content_diff(string $content, int $cs_id, array $payload): array {
+    $selector  = isset($payload['location_dom']) ? (string) $payload['location_dom'] : '';
+    $original  = isset($payload['original_text']) ? (string) $payload['original_text'] : '';
+    $operation = isset($payload['operation']) ? (string) $payload['operation'] : '';
+    $text      = isset($payload['text']) ? (string) $payload['text'] : '';
+    $op = ($operation === 'rewrite') ? 'replace' : $operation;
+    if (!in_array($op, array('replace', 'insert_before', 'insert_after', 'delete'), true)) {
+        return array('applied' => false, 'content' => $content, 'before' => null);
+    }
+    $dom = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $dom->loadHTML('<?xml encoding="UTF-8" ?><div id="seojuice-root">' . $content . '</div>',
+        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors(); libxml_use_internal_errors($prev);
+    $root = $dom->getElementById('seojuice-root');
+    if (!$root) { return array('applied' => false, 'content' => $content, 'before' => null); }
+    $target = seojuice_locate_diff_target($dom, $root, $selector, $original);
+    if (!$target) { return array('applied' => false, 'content' => $content, 'before' => null); }
+
+    $before = array('op' => $op, 'before_html' => null, 'anchor' => null);
+
+    if ($op === 'replace') {
+        $inner = '';
+        foreach ($target->childNodes as $c) { $inner .= $dom->saveHTML($c); }
+        $before['before_html'] = $inner;
+        while ($target->firstChild) { $target->removeChild($target->firstChild); }
+        $target->setAttribute('data-seojuice-cs', (string) $cs_id);
+        // import replacement fragment children into the target
+        $tmp = new DOMDocument();
+        $p2 = libxml_use_internal_errors(true);
+        $tmp->loadHTML('<?xml encoding="UTF-8" ?><div id="f">' . $text . '</div>', LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+        libxml_clear_errors(); libxml_use_internal_errors($p2);
+        $w = $tmp->getElementById('f');
+        if ($w && $w->childNodes->length > 0) {
+            foreach (iterator_to_array($w->childNodes) as $ch) { $target->appendChild($dom->importNode($ch, true)); }
+        } else {
+            $target->appendChild($dom->createTextNode($text));
+        }
+        $before['wrote_text'] = $target->textContent;
+    } elseif ($op === 'insert_before' || $op === 'insert_after') {
+        $node = seojuice_parse_html_fragment_with_marker($dom, $text, $cs_id);
+        if (!$node) { return array('applied' => false, 'content' => $content, 'before' => null); }
+        if ($node instanceof DOMElement) {
+            $node->removeAttribute('data-seojuice-diff-id');
+            $node->setAttribute('data-seojuice-cs', (string) $cs_id);
+        }
+        if ($op === 'insert_before') { $target->parentNode->insertBefore($node, $target); }
+        else { $target->parentNode->insertBefore($node, $target->nextSibling); }
+    } elseif ($op === 'delete') {
+        $before['before_html'] = $dom->saveHTML($target);
+        $before['anchor'] = array(
+            'parent_tag' => $target->parentNode instanceof DOMElement ? $target->parentNode->nodeName : 'div',
+            'sibling_index' => seojuice_element_index($target),
+        );
+        $comment = $dom->createComment(' seojuice-cs=' . $cs_id . ' deleted ');
+        $target->parentNode->replaceChild($comment, $target);
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+    $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+    return array('applied' => true, 'content' => $out, 'before' => $before);
+}
+
+// ELEMENT-only sibling index (ignores comment/text/whitespace nodes - needed for
+// Gutenberg post_content where block comments + whitespace are sibling nodes).
+function seojuice_element_index(DOMNode $node): int {
+    $i = 0; $sib = $node->previousSibling;
+    while ($sib) { if ($sib->nodeType === XML_ELEMENT_NODE) { $i++; } $sib = $sib->previousSibling; }
+    return $i;
+}
+
+function seojuice_store_backup(int $post_id, int $cs_id, array $before): void {
+    $raw = get_post_meta($post_id, '_seojuice_backups', true);
+    $map = is_string($raw) && $raw !== '' ? json_decode($raw, true) : array();
+    if (!is_array($map)) {
+        $map = array();
+    }
+    $map[(string) $cs_id] = $before;
+    update_post_meta($post_id, '_seojuice_backups', wp_json_encode($map));
+}
+
+function seojuice_get_backup(int $post_id, int $cs_id) {
+    $raw = get_post_meta($post_id, '_seojuice_backups', true);
+    $map = is_string($raw) && $raw !== '' ? json_decode($raw, true) : array();
+    return is_array($map) && isset($map[(string) $cs_id]) ? $map[(string) $cs_id] : null;
+}
+
+function seojuice_insert_tagged_link(string $content, string $url, string $keyword, int $cs_id): string {
+    if ($url === '' || $keyword === '' || stripos($content, $keyword) === false) {
+        return $content;
+    }
+    $anchor = '<a href="' . esc_url($url) . '" class="seojuice-link" '
+            . 'data-seojuice-cs="' . $cs_id . '">' . esc_html($keyword) . '</a>';
+    // Replace first whole-word, case-insensitive occurrence only.
+    $pattern = '/\b' . preg_quote($keyword, '/') . '\b/iu';
+    return preg_replace($pattern, $anchor, $content, 1);
+}
+
+function seojuice_rest_apply_changes($request) {
+    $post_id = intval($request->get_param('id'));
+    $owned = seojuice_get_owned_post($post_id);
+    if ($owned instanceof WP_REST_Response) {
+        return $owned;
+    }
+
+    $params = $request->get_json_params();
+    $changes = isset($params['changes']) && is_array($params['changes'])
+        ? $params['changes'] : array();
+
+    $results      = array();
+    $persisted_ids = array();
+    $content       = $owned->post_content;
+    $content_dirty = false;
+
+    // Fetch current registry once so the idempotency guard is O(1) per change.
+    $already_persisted = seojuice_get_persisted_ids($post_id);
+
+    foreach ($changes as $change) {
+        $cs_id   = isset($change['changeset_id']) ? intval($change['changeset_id']) : 0;
+        $type    = isset($change['type']) ? (string) $change['type'] : '';
+        $payload = isset($change['payload']) && is_array($change['payload'])
+            ? $change['payload'] : array();
+
+        if (!$cs_id || $type === '') {
+            $results[(string) $cs_id] = 'skipped';
+            continue;
+        }
+
+        // Idempotency guard: skip a change that is already in the persisted registry.
+        if (in_array($cs_id, $already_persisted, true)) {
+            $results[(string) $cs_id] = 'skipped';
+            continue;
+        }
+
+        if ($type === 'meta') {
+            $sj_before = seojuice_capture_meta_before($post_id);
+            if (isset($payload['meta_description'])) {
+                $meta = sanitize_text_field($payload['meta_description']);
+                update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
+                update_post_meta($post_id, '_aioseop_description', $meta);
+                update_post_meta($post_id, 'rank_math_description', $meta);
+                update_post_meta($post_id, '_seopress_titles_desc', $meta);
+                seojuice_record_meta_version($post_id, intval($cs_id), $sj_before, $meta, array(
+                    '_yoast_wpseo_metadesc' => $meta,
+                    '_aioseop_description'  => $meta,
+                    'rank_math_description' => $meta,
+                    '_seopress_titles_desc' => $meta,
+                ));
+            }
+            $results[(string) $cs_id] = 'applied';
+            $persisted_ids[]           = $cs_id;
+        } elseif ($type === 'internal_link') {
+            $new = seojuice_insert_tagged_link(
+                $content,
+                isset($payload['url']) ? (string) $payload['url'] : '',
+                isset($payload['keyword']) ? (string) $payload['keyword'] : '',
+                $cs_id
+            );
+            if ($new !== $content) {
+                seojuice_store_backup($post_id, $cs_id, array('content_inserted' => true));
+                $content       = $new;
+                $content_dirty = true;
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[]           = $cs_id;
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+            }
+        } elseif ($type === 'register') {
+            $results[(string) $cs_id] = 'applied';
+            $persisted_ids[] = $cs_id;
+        } elseif ($type === 'post_title') {
+            $post = get_post($post_id);
+            $new = isset($payload['title']) ? sanitize_text_field($payload['title']) : '';
+            if ($post && $new !== '') {
+                seojuice_record_field_version($post_id, intval($cs_id), 'post_title', $post->post_title, $new);
+                wp_update_post(array('ID' => $post_id, 'post_title' => $new));
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[] = $cs_id;
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+            }
+        } elseif ($type === 'og') {
+            $map = array(
+                'og_title'       => array('_yoast_wpseo_opengraph-title', 'rank_math_facebook_title', '_seopress_social_fb_title'),
+                'og_description' => array('_yoast_wpseo_opengraph-description', 'rank_math_facebook_description', '_seopress_social_fb_desc'),
+                'og_image'       => array('_yoast_wpseo_opengraph-image', 'rank_math_facebook_image', '_seopress_social_fb_img'),
+            );
+            $wrote_flag = false; $before = array(); $wrote_map = array();
+            foreach ($map as $field => $keys) {
+                if (!isset($payload[$field])) { continue; }
+                $val = ($field === 'og_image') ? esc_url_raw($payload[$field]) : sanitize_text_field($payload[$field]);
+                foreach ($keys as $k) {
+                    $before[$k] = array('present' => metadata_exists('post', $post_id, $k),
+                                        'value' => (string) get_post_meta($post_id, $k, true));
+                    update_post_meta($post_id, $k, $val);
+                    $wrote_map[$k] = $val;
+                }
+                $wrote_flag = true;
+            }
+            if ($wrote_flag) {
+                seojuice_record_meta_version($post_id, intval($cs_id), $before, '', $wrote_map);
+                $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
+            } else { $results[(string) $cs_id] = 'skipped'; }
+        } elseif ($type === 'alt_text') {
+            $url = isset($payload['image_url']) ? esc_url_raw($payload['image_url']) : '';
+            $alt = isset($payload['alt']) ? sanitize_text_field($payload['alt']) : '';
+            $att_id = $url ? attachment_url_to_postid($url) : 0;
+            if ($att_id && $alt !== '') {
+                $prior = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
+                $backups = get_post_meta($post_id, '_seojuice_alt_backups', true);
+                $backups = is_array($backups) ? $backups : array();
+                $backups[(string) $cs_id] = array('att_id' => $att_id, 'prior_alt' => $prior);
+                update_post_meta($post_id, '_seojuice_alt_backups', $backups);
+                update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
+                $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
+            } else { $results[(string) $cs_id] = 'skipped'; }
+        } elseif ($type === 'content_diff') {
+            $res = seojuice_apply_content_diff($content, $cs_id, $payload);
+            if ($res['applied']) {
+                seojuice_record_content_diff_version($post_id, $cs_id, $res['before']);
+                $content = $res['content'];
+                $content_dirty = true;
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[] = $cs_id;
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+            }
+        } else {
+            $results[(string) $cs_id] = 'skipped';
+        }
+    }
+
+    if ($content_dirty) {
+        $upd = wp_update_post(array('ID' => $post_id, 'post_content' => $content), true);
+        if (is_wp_error($upd)) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'Failed to update post',
+            ), 500);
+        }
+    }
+    if (!empty($persisted_ids)) {
+        seojuice_mark_persisted($post_id, $persisted_ids);
+    }
+
+    return new WP_REST_Response(array('success' => true, 'results' => $results), 200);
+}
+
+function seojuice_rest_revert_changes($request) {
+    $post_id = intval($request->get_param('id'));
+    $owned   = seojuice_get_owned_post($post_id);
+    if ($owned instanceof WP_REST_Response) {
+        return $owned;
+    }
+
+    $params = $request->get_json_params();
+    $ids    = isset($params['changeset_ids']) && is_array($params['changeset_ids'])
+        ? array_map('intval', $params['changeset_ids']) : array();
+
+    $reverted = array();
+
+    foreach ($ids as $cs_id) {
+        // Restore metas + post fields + any content_diff body from the version log
+        // (this saves the post itself when it touches the body).
+        $res = seojuice_revert_changeset($post_id, $cs_id);
+        // Alt text lives on the attachment, not this post's version log — restore
+        // it from the per-post `_seojuice_alt_backups` map (no-op if none).
+        seojuice_restore_alt_backup($post_id, $cs_id);
+        // content_diff edits are already handled (drift-aware) by revert_changeset.
+        // Only marker-only edits (internal_link) with no history entry need the
+        // surgical strip — and it must run on FRESH body, not a stale snapshot.
+        if (empty($res['content_diff'])) {
+            $post    = get_post($post_id);
+            $content = $post ? $post->post_content : '';
+            $new     = seojuice_remove_persisted_from_content($content, $cs_id);
+            if ($new !== $content) {
+                $upd = wp_update_post(array('ID' => $post_id, 'post_content' => $new), true);
+                if (is_wp_error($upd)) {
+                    return new WP_REST_Response(array(
+                        'success' => false,
+                        'message' => 'Failed to update post',
+                    ), 500);
+                }
+            }
+        }
+        $reverted[] = $cs_id;
+    }
+
+    return new WP_REST_Response(array('success' => true, 'reverted' => $reverted), 200);
+}
+
+function seojuice_rest_footprint($request) {
+    return new WP_REST_Response(seojuice_collect_footprint(), 200);
+}
+
+function seojuice_rest_get_attachment_alt($request) {
+    $att_id = intval($request->get_param('id'));
+    return new WP_REST_Response(
+        array('alt' => (string) get_post_meta($att_id, '_wp_attachment_image_alt', true)),
+        200
+    );
+}
+
+function seojuice_allow_rest_access($result) {
+    if ($result === true || is_wp_error($result)) {
+        return $result;
+    }
+
+    $request_uri = isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '';
+    if (strpos($request_uri, '/wp-json/seojuice/v1/') !== false || strpos($request_uri, '?rest_route=/seojuice/v1/') !== false) {
+        return true;
+    }
+
+    return $result;
+}
+
+function seojuice_rest_remove_all($request) {
+    return new WP_REST_Response(array('success' => true, 'removed' => seojuice_remove_all_footprint()), 200);
+}
+
+function seojuice_restore_api_key(string $old_key): void {
+    if (!empty($old_key)) {
+        update_option('seojuice_api_key', $old_key);
+    } else {
+        delete_option('seojuice_api_key');
+    }
+}
+
