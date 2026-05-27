@@ -260,7 +260,7 @@ function seojuice_restore_post_from_history(int $post_id): array {
 
 function seojuice_collect_footprint(): array {
     $option_keys = array('seojuice_api_key', 'seojuice_connected', 'seojuice_connected_date',
-        'seojuice_default_category', 'seojuice_js_source', 'seojuice_mode', 'seojuice_version');
+        'seojuice_default_category', 'seojuice_js_source', 'seojuice_mode', 'seojuice_version', 'seojuice_footer_backlink');
     $options_present = array();
     foreach ($option_keys as $o) { if (get_option($o, null) !== null) { $options_present[] = $o; } }
 
@@ -334,7 +334,7 @@ function seojuice_remove_all_footprint(array $opts = array()): array {
     foreach ($fp['posts'] as $p) { seojuice_clean_post_footprint((int) $p['id']); }
 
     foreach (array('seojuice_api_key','seojuice_connected','seojuice_connected_date',
-        'seojuice_default_category','seojuice_js_source','seojuice_mode','seojuice_version') as $o) {
+        'seojuice_default_category','seojuice_js_source','seojuice_mode','seojuice_version','seojuice_footer_backlink') as $o) {
         delete_option($o);
     }
     global $wpdb;

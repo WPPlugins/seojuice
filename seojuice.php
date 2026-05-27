@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.2.0
+Version: 2.3.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -14,7 +14,7 @@ Requires PHP: 7.4
 if (!defined('ABSPATH')) exit;
 require_once __DIR__ . '/includes/footprint.php';
 
-const SEOJUICE_PLUGIN_VERSION = '2.2.0';
+const SEOJUICE_PLUGIN_VERSION = '2.3.0';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -1404,7 +1404,7 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_get_post',
         'permission_callback' => 'seojuice_rest_permission_check',
         'args' => array(
-            'id' => array('validate_callback' => 'is_numeric'),
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
         ),
     ));
 
@@ -1413,7 +1413,7 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_update_post',
         'permission_callback' => 'seojuice_rest_permission_check',
         'args' => array(
-            'id' => array('validate_callback' => 'is_numeric'),
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
         ),
     ));
 
@@ -1422,7 +1422,7 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_delete_post',
         'permission_callback' => 'seojuice_rest_permission_check',
         'args' => array(
-            'id' => array('validate_callback' => 'is_numeric'),
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
         ),
     ));
 
@@ -1462,6 +1462,12 @@ function seojuice_register_rest_routes(): void {
     register_rest_route('seojuice/v1', '/remove-all', array(
         'methods' => 'POST',
         'callback' => 'seojuice_rest_remove_all',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
+    register_rest_route('seojuice/v1', '/footer-backlink', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_footer_backlink',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
 }
@@ -1518,7 +1524,7 @@ function seojuice_rest_status($request) {
         return new WP_REST_Response(array(
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
-            'capabilities' => array('persistent_apply'),
+            'capabilities' => array('persistent_apply', 'footer_backlink'),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -2166,6 +2172,15 @@ function seojuice_apply_diffs(string $html, array $api_data): string {
         }
     }
 
+    // No diff matched: return the body byte-for-byte. Re-serializing the
+    // DOMDocument normalizes HTML entities (&mdash; -> -, &nbsp; -> nbsp, bare
+    // & -> &amp;) across the WHOLE body, so a no-op apply would otherwise mutate
+    // untargeted content (and builder-stored markup) on every render. Skip
+    // non-destructively when we changed nothing.
+    if (empty($applied)) {
+        return $html;
+    }
+
     $out = '';
     foreach ($root->childNodes as $c) {
         $out .= $dom->saveHTML($c);
@@ -2302,9 +2317,106 @@ function seojuice_insert_tagged_link(string $content, string $url, string $keywo
     }
     $anchor = '<a href="' . esc_url($url) . '" class="seojuice-link" '
             . 'data-seojuice-cs="' . $cs_id . '">' . esc_html($keyword) . '</a>';
-    // Replace first whole-word, case-insensitive occurrence only.
+    // Whole-word, case-insensitive, first occurrence only.
     $pattern = '/\b' . preg_quote($keyword, '/') . '\b/iu';
-    return preg_replace($pattern, $anchor, $content, 1);
+
+    // Tokenize the post_content so the keyword is only ever linked inside
+    // VISIBLE plain text. Page builders store grammar in regions the regex
+    // must never write into: HTML tags + attributes (<img alt="keyword">),
+    // HTML/block-editor comments (<!-- wp:... "keyword" -->), shortcodes
+    // ([et_pb_text title="keyword"]), and existing anchors (no nested <a>).
+    // A naive preg_replace on the raw string matches the FIRST occurrence
+    // anywhere -- including inside those regions -- and corrupts builder
+    // markup. We split into "protected" vs "text" segments and replace only
+    // in the first text segment that has a whole-word match.
+    $segments = seojuice_split_linkable_segments($content);
+    foreach ($segments as $i => $seg) {
+        if ($seg['protected']) {
+            continue;
+        }
+        if (preg_match($pattern, $seg['text'])) {
+            $segments[$i]['text'] = preg_replace($pattern, $anchor, $seg['text'], 1);
+            $out = '';
+            foreach ($segments as $s) {
+                $out .= $s['text'];
+            }
+            return $out;
+        }
+    }
+
+    // The only occurrences were inside protected regions: skip
+    // non-destructively rather than corrupt the builder grammar.
+    return $content;
+}
+
+/**
+ * Split content into ordered segments flagged protected/text. Protected
+ * segments (returned verbatim, never linked into) are: HTML tags + comments
+ * (anything <...>), shortcodes ([...]), and the full span of an existing
+ * <a ...>...</a> element (so we never nest anchors). Everything else is
+ * VISIBLE plain text eligible for a single keyword link.
+ *
+ * @return array<int, array{protected: bool, text: string}>
+ */
+function seojuice_split_linkable_segments(string $content): array {
+    $segments = array();
+    $len = strlen($content);
+    $buf = '';
+    $i = 0;
+    while ($i < $len) {
+        $ch = $content[$i];
+
+        // HTML tag or comment: <...> (comments and CDATA may contain '>').
+        if ($ch === '<') {
+            if ($buf !== '') {
+                $segments[] = array('protected' => false, 'text' => $buf);
+                $buf = '';
+            }
+            if (substr($content, $i, 4) === '<!--') {
+                $end = strpos($content, '-->', $i);
+                $stop = ($end === false) ? $len : $end + 3;
+            } else {
+                $end = strpos($content, '>', $i);
+                $stop = ($end === false) ? $len : $end + 1;
+            }
+            $tag = substr($content, $i, $stop - $i);
+
+            // Existing anchor: protect the WHOLE element (open tag, inner, close)
+            // so no link is nested inside it.
+            if (preg_match('/^<a(\s|>)/i', $tag)) {
+                $close = stripos($content, '</a>', $stop);
+                if ($close !== false) {
+                    $stop = $close + 4;
+                    $tag = substr($content, $i, $stop - $i);
+                }
+            }
+            $segments[] = array('protected' => true, 'text' => $tag);
+            $i = $stop;
+            continue;
+        }
+
+        // Shortcode: [...] (single bracket pair, no nested brackets).
+        if ($ch === '[') {
+            $end = strpos($content, ']', $i);
+            if ($end !== false) {
+                if ($buf !== '') {
+                    $segments[] = array('protected' => false, 'text' => $buf);
+                    $buf = '';
+                }
+                $stop = $end + 1;
+                $segments[] = array('protected' => true, 'text' => substr($content, $i, $stop - $i));
+                $i = $stop;
+                continue;
+            }
+        }
+
+        $buf .= $ch;
+        $i++;
+    }
+    if ($buf !== '') {
+        $segments[] = array('protected' => false, 'text' => $buf);
+    }
+    return $segments;
 }
 
 function seojuice_rest_apply_changes($request) {
@@ -2537,3 +2649,26 @@ function seojuice_restore_api_key(string $old_key): void {
     }
 }
 
+
+/**
+ * Output a visible dofollow "Powered by SEOJuice" footer credit when the
+ * seojuice_footer_backlink option is enabled. Free-plan sites keep their
+ * optimizations free by surfacing this link.
+ */
+function seojuice_render_footer_backlink(): void {
+    if (!get_option('seojuice_footer_backlink')) { return; }
+    echo '<div class="seojuice-credit" style="text-align:center;padding:10px 0;font-size:13px;">'
+       . '<a href="https://seojuice.com">Powered by SEOJuice</a></div>';
+}
+add_action('wp_footer', 'seojuice_render_footer_backlink');
+
+/**
+ * Toggle the footer backlink credit on or off.
+ */
+function seojuice_rest_footer_backlink($request) {
+    $params = $request->get_json_params();
+    $enabled = !empty($params['enabled']);
+    if ($enabled) { update_option('seojuice_footer_backlink', '1'); }
+    else { delete_option('seojuice_footer_backlink'); }
+    return new WP_REST_Response(array('enabled' => $enabled), 200);
+}

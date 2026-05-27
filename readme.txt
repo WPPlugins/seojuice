@@ -1,18 +1,20 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.2.0
+Stable tag: 2.3.0
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
 License: GPLv2
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Increase your website visibility across Google, ChatGPT, Claude, Gemini, and Perplexity with automated SEO optimization.
+Increase your website visibility across Google, ChatGPT, Claude, Gemini, and Perplexity with automated SEO optimization. Free plan available.
 
 == Description ==
 
 SEOJuice helps you monitor and improve your website visibility across traditional search engines and AI platforms. Track your presence in ChatGPT, Claude, Gemini, and Perplexity while automating on-page SEO optimization.
+
+**Start for free.** Add a "Powered by SEOJuice" link to your site footer (one click, opt-in) and keep your core optimizations running at no cost — no payment required. Paid plans drop the footer-link requirement and add higher page limits and the full feature set.
 
 **Version 2.2:** Your approved SEO improvements can now be saved as real, lasting edits to your content — visible in your editor and kept even if you remove the plugin — instead of being applied only at page render. Opt-in, and fully reversible: revert any change in one click, or restore your original content on disconnect.
 
@@ -33,6 +35,7 @@ SEOJuice helps you monitor and improve your website visibility across traditiona
 * Meta tags and structured data optimization
 * AI-generated image alt text
 * 95+ language support
+* Optional opt-in "Powered by SEOJuice" footer link to keep the free plan
 
 **Technical SEO Audits**
 * Core Web Vitals monitoring
@@ -59,7 +62,7 @@ Works with any WordPress theme, page builders (Elementor, Divi, Beaver Builder),
 
 1. Install via WordPress plugin directory or upload to `/wp-content/plugins/seojuice/`
 2. Activate the plugin
-3. Sign up at https://seojuice.io (7-day free trial)
+3. Sign up at https://seojuice.io (start for free, or choose a paid plan)
 4. Add your WordPress site in your SEOJuice dashboard
 5. Optimizations start automatically
 
@@ -70,7 +73,7 @@ Go to Settings > SEOJuice to switch modes or manage cache.
 
 = Do I need a SEOJuice account? =
 
-Yes. Sign up at https://seojuice.io for a 7-day free trial.
+Yes. Sign up at https://seojuice.io — you can start on the free plan (see “Is there a free plan?” below) or choose a paid plan.
 
 = Will this slow down my website? =
 
@@ -87,6 +90,14 @@ Yes. Fully compatible with NitroPack, WP Rocket, LiteSpeed Cache, W3 Total Cache
 = Does SEOJuice modify my content? =
 
 By default, no — optimizations are applied dynamically at page render and your stored content stays untouched. If you opt in to persistent edits, approved changes are written into your posts, but every change is reversible: revert any edit with one click, or restore all your original content when you disconnect. Safe to deactivate anytime.
+
+= Is there a free plan? =
+
+Yes — you can start for free. Keep your core SEOJuice optimizations active at no cost by adding a "Powered by SEOJuice" link to your site footer (one click from your dashboard); no payment required. Paid plans remove the footer-link requirement and unlock higher page limits and additional features.
+
+= Does the plugin add a link to my site? =
+
+Only if you opt in. SEOJuice's free plan lets you keep your optimizations active by adding a "Powered by SEOJuice" link to your site footer. This is a visible, dofollow link to seojuice.com shown in the footer of every page, and it is OFF by default — it is added only when you choose to enable it from your SEOJuice dashboard, in exchange for the free plan. You can remove it at any time: turn it off in your dashboard, use "Remove all SEOJuice changes", or deactivate the plugin.
 
 = How do I verify it's working? =
 
@@ -124,6 +135,11 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.3.0 =
+* New: One-click "Powered by SEOJuice" footer link to keep your free plan active — no theme editing.
+* Improved: Page-builder compatibility (Elementor, Divi, WPBakery, Gutenberg) — optimizations never touch shortcodes, blocks, or existing links.
+* Fixed: PHP 8 error on the post-management API; pages no longer change when no optimization applies.
 
 = 2.2.0 =
 * New: Opt-in persistent edits — approved content changes from your SEOJuice dashboard can be written straight into your posts instead of only at page render, so they show up in your editor and stay live even if you later remove the plugin.
@@ -249,6 +265,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.3.0 =
+New free-plan footer link, page-builder safety, and PHP 8 fixes. Recommended for all sites.
 
 = 2.2.0 =
 Opt-in persistent edits: approved dashboard changes can now be saved directly into your posts, with one-click revert and full content restore on disconnect. Off by default — existing render-time optimization is unchanged.
