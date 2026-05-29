@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.3.0
+Stable tag: 2.5.0
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
@@ -17,6 +17,8 @@ SEOJuice helps you monitor and improve your website visibility across traditiona
 **Start for free.** Add a "Powered by SEOJuice" link to your site footer (one click, opt-in) and keep your core optimizations running at no cost — no payment required. Paid plans drop the footer-link requirement and add higher page limits and the full feature set.
 
 **Version 2.2:** Your approved SEO improvements can now be saved as real, lasting edits to your content — visible in your editor and kept even if you remove the plugin — instead of being applied only at page render. Opt-in, and fully reversible: revert any change in one click, or restore your original content on disconnect.
+
+**Version 2.4 & 2.5:** Approved accessibility fixes (alt text, ARIA labels, roles, language attributes) now apply automatically to your live content — safe, invisible-only, and fully reversible. Connecting from your SEOJuice dashboard sets up the plugin's delivery key automatically, with no manual API key entry.
 
 = Core Features =
 
@@ -135,6 +137,13 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.5.0 =
+* Improved: One-click WordPress connection. When you connect your site from the SEOJuice dashboard, the plugin now sets up its own secure delivery key automatically — no copying or pasting an API key by hand. Existing connections keep their key on reconnect, so optimizations never break.
+
+= 2.4.0 =
+* New: Approved accessibility fixes now apply to your live content — missing image alt text, ARIA labels, roles, and language attributes are added automatically. Only safe, invisible attribute fixes are applied; visual changes such as color contrast or sizing remain suggestions you review yourself.
+* Improved: Every applied accessibility fix is one-click reversible and fully restored when you disconnect, just like your other persistent edits — nothing SEOJuice changed is left behind.
 
 = 2.3.0 =
 * New: One-click "Powered by SEOJuice" footer link to keep your free plan active — no theme editing.
@@ -265,6 +274,12 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.5.0 =
+Smoother setup: connecting from your SEOJuice dashboard now provisions the plugin's delivery key automatically, with no manual API key entry. Reconnecting keeps your existing key.
+
+= 2.4.0 =
+Accessibility: approved alt text, ARIA labels, roles, and language attributes now apply to your live content automatically — safe, invisible-only, and fully reversible.
 
 = 2.3.0 =
 New free-plan footer link, page-builder safety, and PHP 8 fixes. Recommended for all sites.

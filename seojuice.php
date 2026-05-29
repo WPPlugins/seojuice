@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.3.0
+Version: 2.5.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -14,7 +14,13 @@ Requires PHP: 7.4
 if (!defined('ABSPATH')) exit;
 require_once __DIR__ . '/includes/footprint.php';
 
-const SEOJUICE_PLUGIN_VERSION = '2.3.0';
+// Changelog 2.4.0: add `attribute_set` delivery — apply/revert/remove-all/audit for
+// allowlisted accessibility attributes (aria-label, aria-labelledby, role, lang, title)
+// on post-body elements, tracked via the `_seojuice_attr_backups` map (no DOM marker).
+// Changelog 2.5.0: add GET /provision — returns the delivery API key to a WP admin
+// (Application Password compatible) so the one-click Authorize-App connect flow can
+// obtain the delivery credential right after auto-installing the plugin.
+const SEOJUICE_PLUGIN_VERSION = '2.5.0';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -1470,8 +1476,47 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_footer_backlink',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
+
+    // Provision: returns this plugin's delivery API key to an authenticated WP
+    // administrator (so it works with a WP Application Password over core auth).
+    // SEOJuice calls this once, right after auto-installing the plugin via the
+    // Authorize-Application password, to learn the key it must use for delivery —
+    // the plugin's REST routes authenticate by X-SEOJuice-API-Key, not WP auth.
+    register_rest_route('seojuice/v1', '/provision', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_provision',
+        'permission_callback' => function () { return current_user_can('manage_options'); },
+    ));
+
+    // E2E test helper: allows restoring the API key after /remove-all wipes it.
+    // Protected by WP admin nonce so it cannot be called from the public internet
+    // without a logged-in administrator session.
+    register_rest_route('seojuice/v1', '/e2e/restore-api-key', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_e2e_restore_api_key',
+        'permission_callback' => function () { return current_user_can('manage_options'); },
+    ));
 }
 add_action('rest_api_init', 'seojuice_register_rest_routes');
+
+// Returns the plugin's delivery API key (generating one on first call), marking the
+// site connected. Authenticated as a WP administrator — so an Application Password
+// works — this is how the one-click connect flow obtains the delivery credential.
+function seojuice_rest_provision($request) {
+    $key = get_option('seojuice_api_key');
+    if (empty($key)) {
+        $key = wp_generate_password(40, false);
+        update_option('seojuice_api_key', $key);
+    }
+    update_option('seojuice_connected', true);
+    // Credential in the body — forbid any proxy/CDN/page-cache from storing it.
+    $resp = new WP_REST_Response(
+        array('api_key' => $key, 'plugin_version' => SEOJUICE_PLUGIN_VERSION),
+        200
+    );
+    $resp->header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return $resp;
+}
 
 // Allow data-seojuice-cs and class on <a> through wp_kses_post so surgical revert
 // can find and unwrap tagged links by their cs id after wp_update_post sanitizes content.
@@ -1787,6 +1832,16 @@ function seojuice_rest_get_post($request) {
             $keywords = array();
         }
 
+        $og_title = get_post_meta($post_id, '_yoast_wpseo_opengraph-title', true)
+            ?: get_post_meta($post_id, 'rank_math_facebook_title', true)
+            ?: get_post_meta($post_id, '_seopress_social_fb_title', true);
+        $og_description = get_post_meta($post_id, '_yoast_wpseo_opengraph-description', true)
+            ?: get_post_meta($post_id, 'rank_math_facebook_description', true)
+            ?: get_post_meta($post_id, '_seopress_social_fb_desc', true);
+        $og_image = get_post_meta($post_id, '_yoast_wpseo_opengraph-image', true)
+            ?: get_post_meta($post_id, 'rank_math_facebook_image', true)
+            ?: get_post_meta($post_id, '_seopress_social_fb_img', true);
+
         return new WP_REST_Response(array(
             'id' => $post->ID,
             'title' => $post->post_title,
@@ -1796,7 +1851,12 @@ function seojuice_rest_get_post($request) {
             'published_date' => get_post_meta($post_id, '_seojuice_published_date', true),
             'keywords' => $keywords,
             'suggestion_id' => get_post_meta($post_id, '_seojuice_suggestion_id', true),
-            'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true),
+            'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true)
+                ?: get_post_meta($post_id, 'rank_math_description', true)
+                ?: get_post_meta($post_id, '_seopress_analysis_target_kw_description', true),
+            'og_title' => $og_title ?: '',
+            'og_description' => $og_description ?: '',
+            'og_image' => $og_image ?: '',
         ), 200);
 
     } catch (Exception $e) {
@@ -2287,6 +2347,67 @@ function seojuice_apply_content_diff(string $content, int $cs_id, array $payload
     return array('applied' => true, 'content' => $out, 'before' => $before);
 }
 
+// Allowlist of attributes the spine may set via attribute_set. These are the safe
+// accessibility attributes the Django adapter emits; anything else is rejected so a
+// compromised/buggy spine can never set arbitrary attributes (e.g. style, onclick).
+const SEOJUICE_ATTR_SET_ALLOWLIST = array('aria-label', 'aria-labelledby', 'role', 'lang', 'title');
+
+// seojuice_xpath_literal() lives in includes/footprint.php (loaded at the top of
+// this file) so uninstall.php — which loads only that file — can use it too.
+
+// Set a single allowlisted attribute on the element identified by element_id in the
+// post body. Mirrors seojuice_apply_content_diff's DOM dance. Tracks via the backup
+// map only -- NEVER a data-seojuice-cs marker, which footprint.php:82 would treat as a
+// signal to delete the whole element on /remove-all.
+// Returns array('applied'=>bool, 'content'=>string, 'backup'=>array|null).
+function seojuice_apply_attribute_set(string $content, int $cs_id, array $payload): array {
+    $element_id = isset($payload['element_id']) ? (string) $payload['element_id'] : '';
+    $attribute  = isset($payload['attribute_name']) ? (string) $payload['attribute_name'] : '';
+    $value      = isset($payload['attribute_value']) ? sanitize_text_field($payload['attribute_value']) : '';
+    if ($element_id === '' || !in_array($attribute, SEOJUICE_ATTR_SET_ALLOWLIST, true)) {
+        return array('applied' => false, 'content' => $content, 'backup' => null);
+    }
+    $dom = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $dom->loadHTML('<?xml encoding="UTF-8" ?><div id="seojuice-root">' . $content . '</div>',
+        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors(); libxml_use_internal_errors($prev);
+    $root = $dom->getElementById('seojuice-root');
+    if (!$root) { return array('applied' => false, 'content' => $content, 'backup' => null); }
+    // Direct XPath -- seojuice_css_to_xpath rejects #id selectors (seojuice.php:2009).
+    $xpath = new DOMXPath($dom);
+    $nodes = $xpath->query('//*[@id=' . seojuice_xpath_literal($element_id) . ']', $root);
+    $target = ($nodes && $nodes->length > 0) ? $nodes->item(0) : null;
+    if (!($target instanceof DOMElement)) {
+        return array('applied' => false, 'content' => $content, 'backup' => null);
+    }
+    $prior_present = $target->hasAttribute($attribute);
+    $prior_value   = $prior_present ? $target->getAttribute($attribute) : '';
+    if ($prior_present && $prior_value === $value) {
+        return array('applied' => false, 'content' => $content, 'backup' => null);
+    }
+    $target->setAttribute($attribute, $value);
+    $out = '';
+    foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+    $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+    $backup = array(
+        'element_id'     => $element_id,
+        'attribute_name' => $attribute,
+        'prior_value'    => $prior_value,
+        'prior_present'  => $prior_present,
+    );
+    return array('applied' => true, 'content' => $out, 'backup' => $backup);
+}
+
+// Record an attribute_set backup under the content post's `_seojuice_attr_backups`
+// map keyed by cs id (same get/normalize/set idiom as `_seojuice_alt_backups`).
+function seojuice_store_attr_backup(int $post_id, int $cs_id, array $backup): void {
+    $backups = get_post_meta($post_id, '_seojuice_attr_backups', true);
+    $backups = is_array($backups) ? $backups : array();
+    $backups[(string) $cs_id] = $backup;
+    update_post_meta($post_id, '_seojuice_attr_backups', $backups);
+}
+
 // ELEMENT-only sibling index (ignores comment/text/whitespace nodes - needed for
 // Gutenberg post_content where block comments + whitespace are sibling nodes).
 function seojuice_element_index(DOMNode $node): int {
@@ -2537,6 +2658,17 @@ function seojuice_rest_apply_changes($request) {
                 update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
                 $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
             } else { $results[(string) $cs_id] = 'skipped'; }
+        } elseif ($type === 'attribute_set') {
+            $res = seojuice_apply_attribute_set($content, $cs_id, $payload);
+            if ($res['applied']) {
+                seojuice_store_attr_backup($post_id, $cs_id, $res['backup']);
+                $content = $res['content'];
+                $content_dirty = true;
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[] = $cs_id;
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+            }
         } elseif ($type === 'content_diff') {
             $res = seojuice_apply_content_diff($content, $cs_id, $payload);
             if ($res['applied']) {
@@ -2589,6 +2721,9 @@ function seojuice_rest_revert_changes($request) {
         // Alt text lives on the attachment, not this post's version log — restore
         // it from the per-post `_seojuice_alt_backups` map (no-op if none).
         seojuice_restore_alt_backup($post_id, $cs_id);
+        // attribute_set edits are tracked off the version log too (no DOM marker) —
+        // restore the prior attribute from `_seojuice_attr_backups` (no-op if none).
+        seojuice_restore_attr_backup($post_id, $cs_id);
         // content_diff edits are already handled (drift-aware) by revert_changeset.
         // Only marker-only edits (internal_link) with no history entry need the
         // surgical strip — and it must run on FRESH body, not a stale snapshot.
@@ -2647,6 +2782,30 @@ function seojuice_restore_api_key(string $old_key): void {
     } else {
         delete_option('seojuice_api_key');
     }
+}
+
+function seojuice_rest_e2e_restore_api_key($request): WP_REST_Response {
+    $api_key = sanitize_text_field($request->get_param('api_key') ?? '');
+    if (empty($api_key)) {
+        return new WP_REST_Response(array('success' => false, 'message' => 'api_key required'), 400);
+    }
+    update_option('seojuice_api_key', $api_key);
+    update_option('seojuice_connected', true);
+
+    // Re-mark all published posts/pages that were touched by /remove-all as
+    // SEOJuice-owned so subsequent e2e tests can still call plugin endpoints.
+    // Only marks posts that already exist (idempotent — safe to call repeatedly).
+    $post_ids = $request->get_param('post_ids');
+    if (is_array($post_ids)) {
+        foreach ($post_ids as $pid) {
+            $pid = intval($pid);
+            if ($pid > 0) {
+                update_post_meta($pid, '_seojuice_published', '1');
+            }
+        }
+    }
+
+    return new WP_REST_Response(array('success' => true), 200);
 }
 
 

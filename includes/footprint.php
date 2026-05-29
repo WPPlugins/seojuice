@@ -224,6 +224,93 @@ function seojuice_restore_all_alt_backups(int $post_id): void {
     delete_post_meta($post_id, '_seojuice_alt_backups');
 }
 
+// attribute_set edits live in the post body but are tracked off the version log (no
+// data-seojuice-cs marker — that would make /remove-all delete the whole element). The
+// apply path records each write under the content post's `_seojuice_attr_backups` map
+// keyed by cs id:
+//   array('<cs_id>' => array('element_id' => '...', 'attribute_name' => 'aria-label',
+//                            'prior_value' => '...', 'prior_present' => true|false))
+function seojuice_get_attr_backups(int $post_id): array {
+    $raw = get_post_meta($post_id, '_seojuice_attr_backups', true);
+    return is_array($raw) ? $raw : array();
+}
+
+// Escape a string for use as an XPath string literal. XPath 1.0 has no escape
+// sequence, so a value containing both ' and " must be assembled with concat().
+// Lives here (not in seojuice.php) because uninstall.php loads ONLY this file and
+// the attribute-restore path below depends on it.
+function seojuice_xpath_literal(string $value): string {
+    if (strpos($value, "'") === false) {
+        return "'" . $value . "'";
+    }
+    if (strpos($value, '"') === false) {
+        return '"' . $value . '"';
+    }
+    $parts = explode("'", $value);
+    $pieces = array();
+    foreach ($parts as $i => $part) {
+        if ($i > 0) { $pieces[] = '"\'"'; }
+        if ($part !== '') { $pieces[] = "'" . $part . "'"; }
+    }
+    return 'concat(' . implode(', ', $pieces) . ')';
+}
+
+// Restore a single cs's prior attribute on the located body element, drop its backup
+// entry + persisted id. Re-parses FRESH body so it is drift-aware and order-independent:
+// no-op if the backup is absent or the element is gone.
+function seojuice_restore_attr_backup(int $post_id, int $cs_id): bool {
+    $backups = seojuice_get_attr_backups($post_id);
+    $key = (string) $cs_id;
+    if (!isset($backups[$key]) || !is_array($backups[$key])) {
+        return false;
+    }
+    $element_id    = isset($backups[$key]['element_id']) ? (string) $backups[$key]['element_id'] : '';
+    $attribute     = isset($backups[$key]['attribute_name']) ? (string) $backups[$key]['attribute_name'] : '';
+    $prior_value   = isset($backups[$key]['prior_value']) ? (string) $backups[$key]['prior_value'] : '';
+    $prior_present = !empty($backups[$key]['prior_present']);
+
+    $post = get_post($post_id);
+    if ($post && $element_id !== '' && $attribute !== '') {
+        $content = $post->post_content;
+        $dom = new DOMDocument();
+        $prev = libxml_use_internal_errors(true);
+        $dom->loadHTML('<?xml encoding="UTF-8" ?><div id="seojuice-root">' . $content . '</div>',
+            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+        libxml_clear_errors(); libxml_use_internal_errors($prev);
+        $root = $dom->getElementById('seojuice-root');
+        if ($root) {
+            $xpath = new DOMXPath($dom);
+            $nodes = $xpath->query('//*[@id=' . seojuice_xpath_literal($element_id) . ']', $root);
+            $target = ($nodes && $nodes->length > 0) ? $nodes->item(0) : null;
+            if ($target instanceof DOMElement) {
+                if ($prior_present) { $target->setAttribute($attribute, $prior_value); }
+                else { $target->removeAttribute($attribute); }
+                $out = '';
+                foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+                $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+                wp_update_post(array('ID' => $post_id, 'post_content' => $out));
+            }
+        }
+    }
+
+    unset($backups[$key]);
+    if (empty($backups)) {
+        delete_post_meta($post_id, '_seojuice_attr_backups');
+    } else {
+        update_post_meta($post_id, '_seojuice_attr_backups', $backups);
+    }
+    seojuice_drop_persisted($post_id, $cs_id);
+    return true;
+}
+
+// Restore every recorded body-attribute edit for a post, then drop the backup meta.
+function seojuice_restore_all_attr_backups(int $post_id): void {
+    foreach (array_keys(seojuice_get_attr_backups($post_id)) as $cs_id) {
+        seojuice_restore_attr_backup($post_id, (int) $cs_id);
+    }
+    delete_post_meta($post_id, '_seojuice_attr_backups');
+}
+
 function seojuice_restore_post_from_history(int $post_id): array {
     $h = seojuice_get_history($post_id);
     $skipped = array();
@@ -272,6 +359,7 @@ function seojuice_collect_footprint(): array {
             array('key' => '_seojuice_history', 'compare' => 'EXISTS'),
             array('key' => '_seojuice_persisted', 'compare' => 'EXISTS'),
             array('key' => '_seojuice_alt_backups', 'compare' => 'EXISTS'),
+            array('key' => '_seojuice_attr_backups', 'compare' => 'EXISTS'),
         ),
     ));
 
@@ -322,9 +410,11 @@ function seojuice_clean_post_footprint(int $post_id): void {
     }
     // 3. restore any attachment alt text (lives off-post) then drop the backup map
     seojuice_restore_all_alt_backups($post_id);
+    // 3b. restore any body-attribute edits (tracked off the version log) then drop the map
+    seojuice_restore_all_attr_backups($post_id);
     // 4. delete owned metas (created posts are KEPT — only ownership meta removed)
     foreach (array('_seojuice_published','_seojuice_suggestion_id','_seojuice_published_date',
-        '_seojuice_keywords','_seojuice_website_id','_seojuice_persisted','_seojuice_backups','_seojuice_backup','_seojuice_alt_backups') as $k) {
+        '_seojuice_keywords','_seojuice_website_id','_seojuice_persisted','_seojuice_backups','_seojuice_backup','_seojuice_alt_backups','_seojuice_attr_backups') as $k) {
         delete_post_meta($post_id, $k);
     }
 }
