@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.5.0
+Version: 2.6.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 5.0
@@ -20,7 +20,11 @@ require_once __DIR__ . '/includes/footprint.php';
 // Changelog 2.5.0: add GET /provision — returns the delivery API key to a WP admin
 // (Application Password compatible) so the one-click Authorize-App connect flow can
 // obtain the delivery credential right after auto-installing the plugin.
-const SEOJUICE_PLUGIN_VERSION = '2.5.0';
+// Changelog 2.6.0: drift-aware alt_text revert — records 'wrote_alt' at apply so
+// seojuice_restore_alt_backup skips the restore when the client has changed the
+// attachment alt since (their edit wins). Old backups lacking 'wrote_alt' restore
+// unconditionally, preserving prior behavior.
+const SEOJUICE_PLUGIN_VERSION = '2.6.0';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -1738,7 +1742,24 @@ function seojuice_rest_get_posts($request) {
             'orderby' => 'date',
             'order' => 'DESC',
         );
-        
+
+        // Tenant isolation: a scoped request only sees its own website's posts
+        // (plus not-yet-stamped legacy posts), never another website's on a
+        // shared/multisite install.
+        $request_website_id = seojuice_request_website_id($request);
+        if ($request_website_id > 0) {
+            unset($args['meta_key'], $args['meta_value']);
+            $args['meta_query'] = array(
+                'relation' => 'AND',
+                array('key' => '_seojuice_published', 'value' => true),
+                array(
+                    'relation' => 'OR',
+                    array('key' => '_seojuice_website_id', 'value' => $request_website_id),
+                    array('key' => '_seojuice_website_id', 'compare' => 'NOT EXISTS'),
+                ),
+            );
+        }
+
         $posts = get_posts($args);
         
         if (!is_array($posts)) {
@@ -1789,7 +1810,32 @@ function seojuice_rest_get_posts($request) {
  * @param int $post_id WordPress post ID.
  * @return WP_Post|WP_REST_Response
  */
-function seojuice_get_owned_post(int $post_id) {
+// The SEOJuice website this delivery is scoped to, from the request header.
+// 0 = unscoped (older backend) — callers treat that as "no website constraint".
+function seojuice_request_website_id($request): int {
+    if (!$request || !method_exists($request, 'get_header')) {
+        return 0;
+    }
+    $raw = $request->get_header('X-SEOJuice-Website-Id');
+    return $raw !== null ? intval($raw) : 0;
+}
+
+// Tenant isolation, backward-compatible. A post is in scope unless BOTH the
+// request and the post carry a website id AND they differ. An unstamped post
+// (legacy / not yet delivered) or an unscoped request is allowed — the post is
+// stamped on its next apply, so isolation rolls in without breaking deliveries.
+function seojuice_post_in_website_scope(int $post_id, int $request_website_id): bool {
+    if ($request_website_id <= 0) {
+        return true;
+    }
+    $post_website_id = intval(get_post_meta($post_id, '_seojuice_website_id', true));
+    if ($post_website_id <= 0) {
+        return true;
+    }
+    return $post_website_id === $request_website_id;
+}
+
+function seojuice_get_owned_post(int $post_id, int $request_website_id = 0) {
     $post = get_post($post_id);
 
     if (!$post instanceof WP_Post) {
@@ -1814,13 +1860,21 @@ function seojuice_get_owned_post(int $post_id) {
         ), 404);
     }
 
+    // Cross-website request: refuse, and do not leak the post's existence.
+    if (!seojuice_post_in_website_scope($post_id, $request_website_id)) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
     return $post;
 }
 
 function seojuice_rest_get_post($request) {
     try {
         $post_id = intval($request->get_param('id'));
-        $post = seojuice_get_owned_post($post_id);
+        $post = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
 
         if ($post instanceof WP_REST_Response) {
             return $post;
@@ -1885,7 +1939,7 @@ function seojuice_backup_post(WP_Post $post) {
 function seojuice_rest_update_post($request) {
     try {
         $post_id = intval($request->get_param('id'));
-        $post = seojuice_get_owned_post($post_id);
+        $post = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
 
         if ($post instanceof WP_REST_Response) {
             return $post;
@@ -1959,7 +2013,7 @@ function seojuice_rest_update_post($request) {
 function seojuice_rest_delete_post($request) {
     try {
         $post_id = intval($request->get_param('id'));
-        $post = seojuice_get_owned_post($post_id);
+        $post = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
 
         if ($post instanceof WP_REST_Response) {
             return $post;
@@ -2542,9 +2596,17 @@ function seojuice_split_linkable_segments(string $content): array {
 
 function seojuice_rest_apply_changes($request) {
     $post_id = intval($request->get_param('id'));
-    $owned = seojuice_get_owned_post($post_id);
+    $request_website_id = seojuice_request_website_id($request);
+    $owned = seojuice_get_owned_post($post_id, $request_website_id);
     if ($owned instanceof WP_REST_Response) {
         return $owned;
+    }
+
+    // Stamp the owning website on first delivery so later requests are scoped to
+    // it (tenant isolation on shared/multisite installs). Only sets it once.
+    if ($request_website_id > 0
+        && intval(get_post_meta($post_id, '_seojuice_website_id', true)) <= 0) {
+        update_post_meta($post_id, '_seojuice_website_id', $request_website_id);
     }
 
     $params = $request->get_json_params();
@@ -2653,7 +2715,7 @@ function seojuice_rest_apply_changes($request) {
                 $prior = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
                 $backups = get_post_meta($post_id, '_seojuice_alt_backups', true);
                 $backups = is_array($backups) ? $backups : array();
-                $backups[(string) $cs_id] = array('att_id' => $att_id, 'prior_alt' => $prior);
+                $backups[(string) $cs_id] = array('att_id' => $att_id, 'prior_alt' => $prior, 'wrote_alt' => $alt);
                 update_post_meta($post_id, '_seojuice_alt_backups', $backups);
                 update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
                 $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
@@ -2703,7 +2765,7 @@ function seojuice_rest_apply_changes($request) {
 
 function seojuice_rest_revert_changes($request) {
     $post_id = intval($request->get_param('id'));
-    $owned   = seojuice_get_owned_post($post_id);
+    $owned   = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
     if ($owned instanceof WP_REST_Response) {
         return $owned;
     }

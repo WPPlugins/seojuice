@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.5.0
+Stable tag: 2.6.0
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
@@ -137,6 +137,11 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.6.0 =
+* Improved: Editing an image's alt text yourself after SEOJuice set it now always wins. Reverting a change or disconnecting never overwrites alt text you changed in the meantime — only the values SEOJuice still owns are restored.
+* Improved: Self-hosted ("local") delivery of the optimization script now serves the same up-to-date version as the CDN, including faster server-side-rendering awareness and cleaner URL handling.
+* Improved: Stronger tenant isolation on multisite and agency installs — each connected site only ever sees and edits its own posts, and a post is scoped to its site on first delivery.
 
 = 2.5.0 =
 * Improved: One-click WordPress connection. When you connect your site from the SEOJuice dashboard, the plugin now sets up its own secure delivery key automatically — no copying or pasting an API key by hand. Existing connections keep their key on reconnect, so optimizations never break.

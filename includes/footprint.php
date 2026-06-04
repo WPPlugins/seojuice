@@ -199,8 +199,15 @@ function seojuice_restore_alt_backup(int $post_id, int $cs_id): bool {
     }
     $att_id = isset($backups[$key]['att_id']) ? (int) $backups[$key]['att_id'] : 0;
     $prior  = isset($backups[$key]['prior_alt']) ? (string) $backups[$key]['prior_alt'] : '';
+    $wrote  = isset($backups[$key]['wrote_alt']) ? (string) $backups[$key]['wrote_alt'] : null;
     if ($att_id) {
-        if ($prior === '') {
+        // Drift-aware: if the client changed the alt after we wrote it, leave
+        // their value untouched. Old backups (no 'wrote_alt') restore
+        // unconditionally, preserving prior behavior.
+        $current = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
+        if ($wrote !== null && $current !== $wrote) {
+            // client edited after us — skip the value restore
+        } elseif ($prior === '') {
             delete_post_meta($att_id, '_wp_attachment_image_alt');
         } else {
             update_post_meta($att_id, '_wp_attachment_image_alt', $prior);

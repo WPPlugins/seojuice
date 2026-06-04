@@ -6,11 +6,6 @@ if (typeof window.SEOJuice === 'undefined') {
         init() {
           if (window.loadedSeojuice) return;
           
-          if (window.seojuiceSSR) {
-            this.enableTrackingOnly();
-            return;
-          }
-          
           window.loadedSeojuice = true;
   
           const currentPageUrl = this.cleanUrl(window.location.href);
@@ -19,18 +14,24 @@ if (typeof window.SEOJuice === 'undefined') {
         
         enableTrackingOnly() {
           window.loadedSeojuice = true;
-
-          const config = window.seojuiceConfig || {};
-          this.track_page_views = config.track_page_views !== false;
-          this.track_link_clicks = !!config.track_link_clicks;
-
-          if (this.track_page_views) {
-            this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
-          }
-
-          if (this.track_link_clicks) {
-            this.setupLinkClickTracking();
-          }
+          
+          fetch('https://smart.seojuice.io/suggestions?url=' + encodeURIComponent(this.cleanUrl(window.location.href)))
+            .then(response => response.json())
+            .then(data => {
+              this.track_page_views = data.track_page_views;
+              this.track_link_clicks = data.track_link_clicks;
+              
+              if (this.track_page_views !== false) {
+                this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
+              }
+              
+              if (this.track_link_clicks) {
+                this.setupLinkClickTracking();
+              }
+            })
+            .catch(error => {
+              console.warn('[SeoJuice] Tracking setup error:', error);
+            });
         },
         
         setupLinkClickTracking() {
@@ -48,6 +49,11 @@ if (typeof window.SEOJuice === 'undefined') {
           // List of URL parameters to remove
           const parametersToRemove = [
             'utm_.*?',
+            'utm_source=.*?',
+            'utm_medium=.*?',
+            'utm_campaign=.*?',
+            'utm_content=.*?',
+            'utm_term=.*?',
             'campaign_id=.*?',
             'cid=.*?',
             'lid=.*?',
@@ -84,6 +90,8 @@ if (typeof window.SEOJuice === 'undefined') {
             'gad_campaignid=.*?',
             'tw_adgroupid=.*?',
             '.*?session.*?id=.*?',
+            '.*?_session_id=.*?',
+            'noscrubs_session_id=.*?',
             'tw_keywordid=.*?',
             'tw_placementid=.*?',
             '_gl=.*?',
@@ -137,35 +145,37 @@ if (typeof window.SEOJuice === 'undefined') {
             meta_description,
             meta_keywords,
             title,
+            h1,
             track_page_views,
             track_link_clicks
           } = data;
-  
-          if (errors.length > 0) {
+
+          // Always attempt to record the page view first — tracking must not
+          // depend on whether suggestions were available. trackPageView itself
+          // skips direct visits with no referrer.
+          if (track_page_views !== false) {
+            this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
+          }
+
+          if (errors && errors.length > 0) {
             errors.forEach(this.showError);
             return;
           }
           if (!is_active) {
             console.warn('Subscribe to automated SEO On-Page Optimizations at https://seojuice.io/pricing');
           }
-  
+
           this.track_page_views = track_page_views;
           this.track_link_clicks = track_link_clicks;
-  
+
           this.updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title });
+          this.updateH1(h1);
           this.processStructuredData(structured_data);
           const linksChanged = this.processLinks(suggestions, isAsian, insert_into_content_only, custom_link_class);
           this.processImages(images);
           this.processAccessibilityElements(accessibility);
-  
-          if (track_page_views !== false) {
-            this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
-          }
-  
-          if (!linksChanged && Array.isArray(suggestions) && suggestions.length > 0) {
-            window.loadedSeojuice = false;
-          }
-  
+          this.processAccessibilityFixes(data.accessibility_config);
+          this.processBrokenLinkFixes(data.broken_link_fixes);
         },
   
         updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title }) {
@@ -207,6 +217,32 @@ if (typeof window.SEOJuice === 'undefined') {
           }
         },
   
+        updateH1(h1) {
+          if (!h1) return;
+
+          const existingH1s = document.querySelectorAll('h1');
+
+          // Multiple H1s — too risky to manipulate
+          if (existingH1s.length > 1) return;
+
+          if (existingH1s.length === 1) {
+            // Replace existing H1 text
+            existingH1s[0].textContent = h1;
+          } else {
+            // No H1 — create and prepend to main content area
+            const h1Element = document.createElement('h1');
+            h1Element.textContent = h1;
+            const container = document.querySelector('main')
+              || document.querySelector('article')
+              || document.querySelector('[role="main"]')
+              || document.querySelector('.content')
+              || document.querySelector('#content');
+            if (container) {
+              container.prepend(h1Element);
+            }
+          }
+        },
+
         processStructuredData(structuredDataString) {
           if (!structuredDataString) return;
           if (structuredDataString === 'null') return;
@@ -236,7 +272,7 @@ if (typeof window.SEOJuice === 'undefined') {
         processLinks(links, isAsian, insertIntoContentOnly, custom_link_class) {
           if (!Array.isArray(links)) return false;
   
-          const contentOnlyTags = '.content, .article, .prose, .article-section, .content-area, .post-body, .post-content, .elementor-widget-container, .elementor-widget-theme-post-content, .blog-post, .article-body, .spnc-post-content, .article-body, .articlebody, .wysiwyg-text, .entry-content, .detail-description, .product-description';
+          const contentOnlyTags = '.content, .article, .prose, .article-section, .content-area, .post-body, .post-content, .elementor-element, .elementor-widget-container, .elementor-widget-theme-post-content, .blog-post, .article-body, .spnc-post-content, .article-body, .articlebody, .wysiwyg-text, .entry-content, .detail-description, .product-description';
           const alreadyReplaced = new Set();
           links.forEach(link => {
             const el = document.createElement('a');
@@ -426,6 +462,7 @@ if (typeof window.SEOJuice === 'undefined') {
           };
   
           imgElements.forEach(img => {
+
             var url = img.getAttribute('src') || img.getAttribute('data-src') || '';
             // Check src
             const altFromSrc = checkUrl(url);
@@ -464,8 +501,9 @@ if (typeof window.SEOJuice === 'undefined') {
   
             if (parsedElement) {
               const tagName = parsedElement.tagName.toLowerCase();
+              const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape : v => v.replace(/([^\w-])/g, '\\$1');
               const attributes = Array.from(parsedElement.attributes)
-                .map(attr => `[${attr.name}="${attr.value}"]`)
+                .map(attr => `[${attr.name}="${esc(attr.value)}"]`)
                 .join('');
   
               try {
@@ -473,13 +511,19 @@ if (typeof window.SEOJuice === 'undefined') {
                 const selector = `${tagName}${attributes}`;
                 targetElement = document.querySelector(selector);
               } catch (e) {
-                return;
+                // Selector still invalid after escaping — skip this element
               }
   
               // If not found, try a more lenient selector
               if (!targetElement) {
-                const lenientSelector = `${tagName}[name="${parsedElement.getAttribute('name')}"]`;
-                targetElement = document.querySelector(lenientSelector);
+                const nameVal = parsedElement.getAttribute('name');
+                if (nameVal) {
+                  try {
+                    targetElement = document.querySelector(`${tagName}[name="${esc(nameVal)}"]`);
+                  } catch (e) {
+                    // skip
+                  }
+                }
               }
             }
   
@@ -488,7 +532,12 @@ if (typeof window.SEOJuice === 'undefined') {
               targetElement = document.getElementById(tag_id);
             }
             if (!targetElement && class_names) {
-              targetElement = document.querySelector(`.${class_names.split(' ').join('.')}`);
+              try {
+                const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape : v => v.replace(/([^\w-])/g, '\\$1');
+                targetElement = document.querySelector(class_names.split(' ').filter(Boolean).map(c => `.${esc(c)}`).join(''));
+              } catch (e) {
+                // skip
+              }
             }
   
             if (targetElement) {
@@ -522,7 +571,80 @@ if (typeof window.SEOJuice === 'undefined') {
           if (element.tagName === 'BUTTON' && !element.getAttribute('aria-label')) {
             element.setAttribute('aria-label', suggestedAriaLabel || 'Button');
           }
-        }
+        },
+
+        processAccessibilityFixes(config) {
+          if (!config || !config.enabled) return;
+
+          this.fixLanguageAttribute(config.language);
+          this.fixClickableDivs();
+          this.fixUnlabeledFormControls();
+        },
+
+        fixLanguageAttribute(lang) {
+          if (lang && !document.documentElement.getAttribute('lang')) {
+            document.documentElement.setAttribute('lang', lang);
+          }
+        },
+
+        fixClickableDivs() {
+          document.querySelectorAll('div[onclick], span[onclick]').forEach(el => {
+            if (!el.getAttribute('role')) el.setAttribute('role', 'button');
+            if (!el.getAttribute('tabindex')) el.setAttribute('tabindex', '0');
+            if (!el.getAttribute('aria-label')) {
+              const text = (el.textContent || '').trim().substring(0, 100);
+              if (text) el.setAttribute('aria-label', text);
+            }
+            // Allow keyboard activation
+            if (!el.getAttribute('onkeydown')) {
+              el.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  this.click();
+                }
+              });
+            }
+          });
+        },
+
+        fixUnlabeledFormControls() {
+          document.querySelectorAll('input, select, textarea').forEach(el => {
+            if (el.type === 'hidden' || el.type === 'submit') return;
+            if (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby')) return;
+            if (el.id) {
+              try {
+                const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape : v => v.replace(/([^\w-])/g, '\\$1');
+                if (document.querySelector('label[for="' + esc(el.id) + '"]')) return;
+              } catch (e) {
+                // skip
+              }
+            }
+            if (el.closest('label')) return;
+
+            const label = el.placeholder || el.name || el.title || '';
+            if (label) el.setAttribute('aria-label', label);
+          });
+        },
+
+        processBrokenLinkFixes(fixes) {
+            if (!Array.isArray(fixes) || fixes.length === 0) return;
+            fixes.forEach(fix => {
+                const { broken_url, action, replacement_url } = fix;
+                if (!broken_url || !action) return;
+
+                document.querySelectorAll('a').forEach(a => {
+                    if (a.href !== broken_url && a.getAttribute('href') !== broken_url) return;
+
+                    if (action === 'unlink') {
+                        const span = document.createElement('span');
+                        span.textContent = a.textContent;
+                        a.parentNode.replaceChild(span, a);
+                    } else if (action === 'replace' && replacement_url) {
+                        a.setAttribute('href', replacement_url);
+                    }
+                });
+            });
+        },
       };
   
       function registerListeners() {
