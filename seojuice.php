@@ -24,7 +24,11 @@ require_once __DIR__ . '/includes/footprint.php';
 // seojuice_restore_alt_backup skips the restore when the client has changed the
 // attachment alt since (their edit wins). Old backups lacking 'wrote_alt' restore
 // unconditionally, preserving prior behavior.
-const SEOJUICE_PLUGIN_VERSION = '2.6.0';
+// Changelog 2.7.0: add `url_replace` delivery — swaps a broken href/src attribute on
+// a post-body element (action:'replace') or removes the element entirely
+// (action:'unlink'). Tagged with data-seojuice-cs and tracked via _seojuice_url_backups
+// for drift-aware revert without touching footprint.php.
+const SEOJUICE_PLUGIN_VERSION = '2.7.0';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -1522,13 +1526,23 @@ function seojuice_rest_provision($request) {
     return $resp;
 }
 
-// Allow data-seojuice-cs and class on <a> through wp_kses_post so surgical revert
-// can find and unwrap tagged links by their cs id after wp_update_post sanitizes content.
-// data-seojuice-cs (persisted) is distinct from data-seojuice-diff-id (render-time buffer).
+// Allow data-seojuice-cs and class through wp_kses_post on every tag that url_replace
+// can target so the revert marker survives wp_update_post sanitisation.  <a> also keeps
+// 'class' for internal-link styling.  data-seojuice-cs (persisted) is distinct from
+// data-seojuice-diff-id (render-time buffer).
 add_filter('wp_kses_allowed_html', function ($tags, $context) {
-    if ($context === 'post' && isset($tags['a'])) {
+    if ($context !== 'post') {
+        return $tags;
+    }
+    if (isset($tags['a'])) {
         $tags['a']['data-seojuice-cs'] = true;
-        $tags['a']['class'] = true;
+        $tags['a']['class']            = true;
+    }
+    foreach (array('img', 'source', 'video', 'audio', 'iframe', 'picture', 'link') as $t) {
+        if (!isset($tags[$t])) {
+            $tags[$t] = array();
+        }
+        $tags[$t]['data-seojuice-cs'] = true;
     }
     return $tags;
 }, 10, 2);
@@ -1573,7 +1587,7 @@ function seojuice_rest_status($request) {
         return new WP_REST_Response(array(
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
-            'capabilities' => array('persistent_apply', 'footer_backlink'),
+            'capabilities' => array('persistent_apply', 'footer_backlink', 'url_replace'),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -2462,6 +2476,209 @@ function seojuice_store_attr_backup(int $post_id, int $cs_id, array $backup): vo
     update_post_meta($post_id, '_seojuice_attr_backups', $backups);
 }
 
+// Apply a url_replace change: swap (or remove) an HTML attribute on every matching
+// element in the post body. Mirrors seojuice_apply_content_diff's DOM dance.
+//
+// action='replace': sets $payload['attr'] to $payload['new_url'] on each element
+//   whose current attribute value equals $payload['old_url']; tags the element with
+//   data-seojuice-cs so revert (and /remove-all) can find it.
+// action='unlink': removes the element and leaves an HTML comment marker
+//   <!-- seojuice-cs=N deleted --> so seojuice_reinsert_deleted can restore it.
+//
+// Idempotency: elements already carrying data-seojuice-cs=N OR already bearing the
+// new_url are skipped so a double-apply is a no-op.
+//
+// Returns array('applied'=>bool, 'content'=>string, 'before'=>array|null).
+//   'before' contains {action, tag, attr, old_url, new_url} for 'replace', or
+//   {action, tag, before_html} for 'unlink' — stored via seojuice_store_url_backup.
+// Tags and attributes the url_replace op is permitted to touch.
+// Anything outside these sets is rejected so a buggy/compromised spine cannot
+// rewrite arbitrary attributes (e.g. onclick, style) or non-media elements.
+const SEOJUICE_URL_REPLACE_TAG_ALLOWLIST  = array('a', 'img', 'source', 'video', 'audio', 'iframe', 'picture', 'link');
+const SEOJUICE_URL_REPLACE_ATTR_ALLOWLIST = array('href', 'src', 'srcset');
+
+function seojuice_apply_url_replace(string $content, int $cs_id, array $payload): array {
+    $tag     = isset($payload['tag'])     ? strtolower((string) $payload['tag'])     : '';
+    $attr    = isset($payload['attr'])    ? strtolower((string) $payload['attr'])    : '';
+    $old_url = isset($payload['old_url']) ? (string) $payload['old_url'] : '';
+    $new_url = isset($payload['new_url']) ? esc_url_raw($payload['new_url'])         : '';
+    $action  = isset($payload['action']) && $payload['action'] === 'unlink' ? 'unlink' : 'replace';
+
+    // Reject disallowed tags or attributes before touching the DOM.
+    if (!in_array($tag, SEOJUICE_URL_REPLACE_TAG_ALLOWLIST, true)
+            || !in_array($attr, SEOJUICE_URL_REPLACE_ATTR_ALLOWLIST, true)) {
+        return array('applied' => false, 'content' => $content, 'before' => null);
+    }
+
+    if ($tag === '' || ($action === 'replace' && ($attr === '' || $old_url === '' || $new_url === ''))
+            || ($action === 'unlink' && ($attr === '' || $old_url === ''))) {
+        return array('applied' => false, 'content' => $content, 'before' => null);
+    }
+
+    $dom = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $dom->loadHTML(
+        '<?xml encoding="UTF-8" ?><div id="seojuice-root">' . $content . '</div>',
+        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+    );
+    libxml_clear_errors(); libxml_use_internal_errors($prev);
+    $root = $dom->getElementById('seojuice-root');
+    if (!$root) { return array('applied' => false, 'content' => $content, 'before' => null); }
+
+    $cs_str   = (string) $cs_id;
+    $changed  = 0;
+    $before   = null;
+
+    foreach (iterator_to_array($root->getElementsByTagName($tag)) as $el) {
+        if (!($el instanceof DOMElement)) { continue; }
+        // Idempotency: skip if this changeset was already applied to the element.
+        if ($el->getAttribute('data-seojuice-cs') === $cs_str) { continue; }
+        // Only touch elements whose attribute currently holds the old URL.
+        if ($el->getAttribute($attr) !== $old_url) { continue; }
+
+        if ($action === 'replace') {
+            if ($before === null) {
+                $before = array('action' => 'replace', 'tag' => $tag, 'attr' => $attr,
+                                'old_url' => $old_url, 'new_url' => $new_url);
+            }
+            $el->setAttribute($attr, $new_url);
+            $el->setAttribute('data-seojuice-cs', $cs_str);
+            $changed++;
+        } else {
+            // action === 'unlink': capture outer HTML then remove the element.
+            $el_html = $dom->saveHTML($el);
+            if ($before === null) {
+                $before = array('action' => 'unlink', 'tag' => $tag, 'attr' => $attr,
+                                'old_url' => $old_url, 'before_html' => $el_html);
+            }
+            $comment = $dom->createComment(' seojuice-cs=' . $cs_str . ' deleted ');
+            $el->parentNode->replaceChild($comment, $el);
+            $changed++;
+        }
+    }
+
+    if ($changed === 0) {
+        return array('applied' => false, 'content' => $content, 'before' => null);
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+    $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+    return array('applied' => true, 'content' => $out, 'before' => $before);
+}
+
+// Store a url_replace backup under the content post's `_seojuice_url_backups` meta
+// keyed by cs_id, using the same get/normalize/set idiom as `_seojuice_attr_backups`.
+function seojuice_store_url_backup(int $post_id, int $cs_id, array $backup): void {
+    $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
+    $backups = is_array($backups) ? $backups : array();
+    $backups[(string) $cs_id] = $backup;
+    update_post_meta($post_id, '_seojuice_url_backups', $backups);
+}
+
+// Revert a single url_replace changeset:
+//   action='replace': find element by data-seojuice-cs, restore old attribute, remove marker.
+//   action='unlink':  find the <!-- seojuice-cs=N deleted --> comment, reinsert before_html.
+// Returns true if a backup existed and was processed.
+function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
+    $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
+    $backups = is_array($backups) ? $backups : array();
+    $key = (string) $cs_id;
+    if (!isset($backups[$key]) || !is_array($backups[$key])) {
+        return false;
+    }
+    $b      = $backups[$key];
+    $action = isset($b['action']) ? (string) $b['action'] : 'replace';
+    $post   = get_post($post_id);
+    if (!$post) { return false; }
+    $content = $post->post_content;
+    $new_content = $content;
+
+    if ($action === 'replace') {
+        $attr    = isset($b['attr'])    ? (string) $b['attr']    : '';
+        $old_url = isset($b['old_url']) ? (string) $b['old_url'] : '';
+        $new_url = isset($b['new_url']) ? (string) $b['new_url'] : '';
+        $marker  = 'data-seojuice-cs="' . $cs_id . '"';
+        if ($attr !== '' && $old_url !== '' && strpos($content, $marker) !== false) {
+            $dom = new DOMDocument();
+            $prev = libxml_use_internal_errors(true);
+            $dom->loadHTML(
+                '<?xml encoding="UTF-8" ?><div id="seojuice-rm-root">' . $content . '</div>',
+                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            );
+            libxml_clear_errors(); libxml_use_internal_errors($prev);
+            $root = $dom->getElementById('seojuice-rm-root');
+            if ($root) {
+                $xpath = new DOMXPath($dom);
+                $nodes = $xpath->query('//*[@data-seojuice-cs="' . $cs_id . '"]', $root);
+                foreach (iterator_to_array($nodes) as $el) {
+                    if (!($el instanceof DOMElement)) { continue; }
+                    // Drift check: if the attribute no longer holds the value we wrote, skip.
+                    if ($new_url !== '' && $el->getAttribute($attr) !== $new_url) { continue; }
+                    $el->setAttribute($attr, $old_url);
+                    $el->removeAttribute('data-seojuice-cs');
+                }
+                $out = '';
+                foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+                $new_content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+            }
+        }
+    } else {
+        // action === 'unlink': find the comment marker and reinsert the element.
+        $needle = 'seojuice-cs=' . $cs_id . ' deleted';
+        $before_html = isset($b['before_html']) ? (string) $b['before_html'] : '';
+        if (strpos($content, $needle) !== false && $before_html !== '') {
+            $dom = new DOMDocument();
+            $prev = libxml_use_internal_errors(true);
+            $dom->loadHTML(
+                '<?xml encoding="UTF-8" ?><div id="seojuice-rm-root">' . $content . '</div>',
+                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            );
+            libxml_clear_errors(); libxml_use_internal_errors($prev);
+            $root = $dom->getElementById('seojuice-rm-root');
+            if ($root) {
+                $xpath = new DOMXPath($dom);
+                $comments = $xpath->query('//comment()[contains(., "' . $needle . '")]', $root);
+                if ($comments && $comments->length > 0) {
+                    $marker_node = $comments->item(0);
+                    $tmp = new DOMDocument();
+                    $p2  = libxml_use_internal_errors(true);
+                    $tmp->loadHTML(
+                        '<?xml encoding="UTF-8" ?><div id="f">' . $before_html . '</div>',
+                        LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+                    );
+                    libxml_clear_errors(); libxml_use_internal_errors($p2);
+                    $w = $tmp->getElementById('f');
+                    if ($w && $w->firstChild) {
+                        $marker_node->parentNode->replaceChild(
+                            $dom->importNode($w->firstChild, true),
+                            $marker_node
+                        );
+                    } else {
+                        $marker_node->parentNode->removeChild($marker_node);
+                    }
+                    $out = '';
+                    foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+                    $new_content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+                }
+            }
+        }
+    }
+
+    if ($new_content !== $content) {
+        wp_update_post(array('ID' => $post_id, 'post_content' => $new_content));
+    }
+
+    unset($backups[$key]);
+    if (empty($backups)) {
+        delete_post_meta($post_id, '_seojuice_url_backups');
+    } else {
+        update_post_meta($post_id, '_seojuice_url_backups', $backups);
+    }
+    seojuice_drop_persisted($post_id, $cs_id);
+    return true;
+}
+
 // ELEMENT-only sibling index (ignores comment/text/whitespace nodes - needed for
 // Gutenberg post_content where block comments + whitespace are sibling nodes).
 function seojuice_element_index(DOMNode $node): int {
@@ -2731,6 +2948,18 @@ function seojuice_rest_apply_changes($request) {
             } else {
                 $results[(string) $cs_id] = 'skipped';
             }
+        } elseif ($type === 'url_replace') {
+            $res = seojuice_apply_url_replace($content, $cs_id, $payload);
+            if ($res['applied']) {
+                seojuice_store_url_backup($post_id, $cs_id, $res['before']);
+                $content = $res['content'];
+                $content_dirty = true;
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[] = $cs_id;
+            } else {
+                // 0 elements matched — URL is not in post_content (theme/builder asset).
+                $results[(string) $cs_id] = 'skipped';
+            }
         } elseif ($type === 'content_diff') {
             $res = seojuice_apply_content_diff($content, $cs_id, $payload);
             if ($res['applied']) {
@@ -2786,6 +3015,9 @@ function seojuice_rest_revert_changes($request) {
         // attribute_set edits are tracked off the version log too (no DOM marker) —
         // restore the prior attribute from `_seojuice_attr_backups` (no-op if none).
         seojuice_restore_attr_backup($post_id, $cs_id);
+        // url_replace edits store their own backup in `_seojuice_url_backups` because
+        // the revert semantics differ from content_diff (attribute restore vs HTML reflow).
+        seojuice_restore_url_backup($post_id, $cs_id);
         // content_diff edits are already handled (drift-aware) by revert_changeset.
         // Only marker-only edits (internal_link) with no history entry need the
         // surgical strip — and it must run on FRESH body, not a stale snapshot.

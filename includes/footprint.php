@@ -318,6 +318,114 @@ function seojuice_restore_all_attr_backups(int $post_id): void {
     delete_post_meta($post_id, '_seojuice_attr_backups');
 }
 
+// Restore every recorded url_replace edit for a post: for each backup, locate the
+// data-seojuice-cs="N" element, restore the original attribute, and strip the marker.
+// Drops the backup meta when done.  Must be called BEFORE seojuice_remove_persisted_from_content
+// so the marker is gone before the generic sweep runs — otherwise a tagged non-<a> element
+// (e.g. <img>) would be deleted instead of restored.
+//
+// This function is intentionally self-contained (no call to seojuice_restore_url_backup in
+// seojuice.php) because uninstall.php loads ONLY this file, not seojuice.php.
+function seojuice_restore_all_url_backups(int $post_id): void {
+    $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
+    if (!is_array($backups) || empty($backups)) {
+        return;
+    }
+
+    // Process all backups against one fresh fetch of the post body, writing once.
+    $post = get_post($post_id);
+    if (!$post) {
+        delete_post_meta($post_id, '_seojuice_url_backups');
+        return;
+    }
+    $content = $post->post_content;
+    $dirty   = false;
+
+    foreach ($backups as $cs_id => $b) {
+        if (!is_array($b)) { continue; }
+        $cs_id  = (int) $cs_id;
+        $action = isset($b['action']) ? (string) $b['action'] : 'replace';
+
+        if ($action === 'replace') {
+            $attr    = isset($b['attr'])    ? (string) $b['attr']    : '';
+            $old_url = isset($b['old_url']) ? (string) $b['old_url'] : '';
+            $new_url = isset($b['new_url']) ? (string) $b['new_url'] : '';
+            $marker  = 'data-seojuice-cs="' . $cs_id . '"';
+            if ($attr === '' || $old_url === '' || strpos($content, $marker) === false) {
+                continue;
+            }
+            $dom  = new DOMDocument();
+            $prev = libxml_use_internal_errors(true);
+            $dom->loadHTML(
+                '<?xml encoding="UTF-8" ?><div id="seojuice-rm-root">' . $content . '</div>',
+                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            );
+            libxml_clear_errors(); libxml_use_internal_errors($prev);
+            $root = $dom->getElementById('seojuice-rm-root');
+            if (!$root) { continue; }
+            $xpath = new DOMXPath($dom);
+            $nodes = $xpath->query('//*[@data-seojuice-cs="' . $cs_id . '"]', $root);
+            foreach (iterator_to_array($nodes) as $el) {
+                if (!($el instanceof DOMElement)) { continue; }
+                // Swap the attribute back only if it still holds the value we wrote
+                // (drift-safe — don't clobber a manual edit), but ALWAYS strip our marker
+                // so the generic persisted-sweep below can't delete this element.
+                if ($new_url === '' || $el->getAttribute($attr) === $new_url) {
+                    $el->setAttribute($attr, $old_url);
+                }
+                $el->removeAttribute('data-seojuice-cs');
+            }
+            $out = '';
+            foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+            $content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+            $dirty   = true;
+        } elseif ($action === 'unlink') {
+            // For unlink, the element was removed and a comment marker left. Reinsert it.
+            $needle      = 'seojuice-cs=' . $cs_id . ' deleted';
+            $before_html = isset($b['before_html']) ? (string) $b['before_html'] : '';
+            if (strpos($content, $needle) === false || $before_html === '') { continue; }
+            $dom  = new DOMDocument();
+            $prev = libxml_use_internal_errors(true);
+            $dom->loadHTML(
+                '<?xml encoding="UTF-8" ?><div id="seojuice-rm-root">' . $content . '</div>',
+                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            );
+            libxml_clear_errors(); libxml_use_internal_errors($prev);
+            $root = $dom->getElementById('seojuice-rm-root');
+            if (!$root) { continue; }
+            $xpath    = new DOMXPath($dom);
+            $comments = $xpath->query('//comment()[contains(., "' . $needle . '")]', $root);
+            if (!$comments || $comments->length === 0) { continue; }
+            $marker_node = $comments->item(0);
+            $tmp  = new DOMDocument();
+            $p2   = libxml_use_internal_errors(true);
+            $tmp->loadHTML(
+                '<?xml encoding="UTF-8" ?><div id="f">' . $before_html . '</div>',
+                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            );
+            libxml_clear_errors(); libxml_use_internal_errors($p2);
+            $w = $tmp->getElementById('f');
+            if ($w && $w->firstChild) {
+                $marker_node->parentNode->replaceChild(
+                    $dom->importNode($w->firstChild, true),
+                    $marker_node
+                );
+            } else {
+                $marker_node->parentNode->removeChild($marker_node);
+            }
+            $out = '';
+            foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+            $content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
+            $dirty   = true;
+        }
+    }
+
+    if ($dirty) {
+        wp_update_post(array('ID' => $post_id, 'post_content' => $content));
+    }
+    delete_post_meta($post_id, '_seojuice_url_backups');
+}
+
 function seojuice_restore_post_from_history(int $post_id): array {
     $h = seojuice_get_history($post_id);
     $skipped = array();
@@ -367,6 +475,7 @@ function seojuice_collect_footprint(): array {
             array('key' => '_seojuice_persisted', 'compare' => 'EXISTS'),
             array('key' => '_seojuice_alt_backups', 'compare' => 'EXISTS'),
             array('key' => '_seojuice_attr_backups', 'compare' => 'EXISTS'),
+            array('key' => '_seojuice_url_backups', 'compare' => 'EXISTS'),
         ),
     ));
 
@@ -403,7 +512,11 @@ function seojuice_clean_post_footprint(int $post_id): void {
     }
     // 1. restore shared SEO metas via reverse-replay of the version log (also deletes _seojuice_history)
     seojuice_restore_post_from_history($post_id);
-    // 2. surgically revert persisted content edits, then save if changed
+    // 2. restore url_replace edits (swap attr back, strip data-seojuice-cs marker) BEFORE
+    //    the generic persisted-element sweep, so the marker is gone and the element is not
+    //    deleted by seojuice_remove_persisted_from_content (which deletes non-<a> elements).
+    seojuice_restore_all_url_backups($post_id);
+    // 2b. surgically revert remaining persisted content edits, then save if changed
     $persisted = seojuice_get_persisted_ids($post_id);
     if (!empty($persisted)) {
         $post = get_post($post_id);
@@ -421,7 +534,7 @@ function seojuice_clean_post_footprint(int $post_id): void {
     seojuice_restore_all_attr_backups($post_id);
     // 4. delete owned metas (created posts are KEPT — only ownership meta removed)
     foreach (array('_seojuice_published','_seojuice_suggestion_id','_seojuice_published_date',
-        '_seojuice_keywords','_seojuice_website_id','_seojuice_persisted','_seojuice_backups','_seojuice_backup','_seojuice_alt_backups','_seojuice_attr_backups') as $k) {
+        '_seojuice_keywords','_seojuice_website_id','_seojuice_persisted','_seojuice_backups','_seojuice_backup','_seojuice_alt_backups','_seojuice_attr_backups','_seojuice_url_backups') as $k) {
         delete_post_meta($post_id, $k);
     }
 }
