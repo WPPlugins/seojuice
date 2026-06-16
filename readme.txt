@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.7.0
+Stable tag: 2.7.1
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 7.4
@@ -137,6 +137,9 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.7.1 =
+* Fixed: undoing a broken-link removal now restores every affected link, not just the first.
 
 = 2.7.0 =
 * Maintenance and reliability improvements.
@@ -282,6 +285,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.7.1 =
+Reliability fix: undoing a broken-link removal now restores every affected link.
 
 = 2.7.0 =
 Maintenance and reliability improvements.

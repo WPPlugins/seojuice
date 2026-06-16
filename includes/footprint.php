@@ -380,10 +380,18 @@ function seojuice_restore_all_url_backups(int $post_id): void {
             $content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
             $dirty   = true;
         } elseif ($action === 'unlink') {
-            // For unlink, the element was removed and a comment marker left. Reinsert it.
-            $needle      = 'seojuice-cs=' . $cs_id . ' deleted';
-            $before_html = isset($b['before_html']) ? (string) $b['before_html'] : '';
-            if (strpos($content, $needle) === false || $before_html === '') { continue; }
+            // For unlink, the element was removed and comment markers left. Reinsert all.
+            $needle = 'seojuice-cs=' . $cs_id . ' deleted';
+            // Backward-compat: 2.7.0 backups store a single 'before_html' string;
+            // 2.7.1+ store an ordered 'before_htmls' array. Resolve to a list.
+            if (!empty($b['before_htmls']) && is_array($b['before_htmls'])) {
+                $htmls = $b['before_htmls'];
+            } elseif (!empty($b['before_html']) && is_string($b['before_html'])) {
+                $htmls = array($b['before_html']);
+            } else {
+                $htmls = array();
+            }
+            if (strpos($content, $needle) === false || empty($htmls)) { continue; }
             $dom  = new DOMDocument();
             $prev = libxml_use_internal_errors(true);
             $dom->loadHTML(
@@ -395,23 +403,30 @@ function seojuice_restore_all_url_backups(int $post_id): void {
             if (!$root) { continue; }
             $xpath    = new DOMXPath($dom);
             $comments = $xpath->query('//comment()[contains(., "' . $needle . '")]', $root);
-            if (!$comments || $comments->length === 0) { continue; }
-            $marker_node = $comments->item(0);
-            $tmp  = new DOMDocument();
-            $p2   = libxml_use_internal_errors(true);
-            $tmp->loadHTML(
-                '<?xml encoding="UTF-8" ?><div id="f">' . $before_html . '</div>',
-                LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
-            );
-            libxml_clear_errors(); libxml_use_internal_errors($p2);
-            $w = $tmp->getElementById('f');
-            if ($w && $w->firstChild) {
-                $marker_node->parentNode->replaceChild(
-                    $dom->importNode($w->firstChild, true),
-                    $marker_node
+            // Snapshot comment nodes BEFORE mutating the DOM to avoid live-list corruption.
+            $comment_nodes = ($comments && $comments->length > 0)
+                ? iterator_to_array($comments, false)
+                : array();
+            if (empty($comment_nodes)) { continue; }
+            $pairs = min(count($comment_nodes), count($htmls));
+            for ($i = 0; $i < $pairs; $i++) {
+                $marker_node = $comment_nodes[$i];
+                $tmp  = new DOMDocument();
+                $p2   = libxml_use_internal_errors(true);
+                $tmp->loadHTML(
+                    '<?xml encoding="UTF-8" ?><div id="f">' . $htmls[$i] . '</div>',
+                    LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
                 );
-            } else {
-                $marker_node->parentNode->removeChild($marker_node);
+                libxml_clear_errors(); libxml_use_internal_errors($p2);
+                $w = $tmp->getElementById('f');
+                if ($w && $w->firstChild) {
+                    $marker_node->parentNode->replaceChild(
+                        $dom->importNode($w->firstChild, true),
+                        $marker_node
+                    );
+                } else {
+                    $marker_node->parentNode->removeChild($marker_node);
+                }
             }
             $out = '';
             foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }

@@ -28,7 +28,9 @@ require_once __DIR__ . '/includes/footprint.php';
 // a post-body element (action:'replace') or removes the element entirely
 // (action:'unlink'). Tagged with data-seojuice-cs and tracked via _seojuice_url_backups
 // for drift-aware revert without touching footprint.php.
-const SEOJUICE_PLUGIN_VERSION = '2.7.0';
+// Changelog 2.7.1: unlink revert/cleanup now restores EVERY removed occurrence of a
+//   repeated broken URL (was: only the first), preventing silent content loss on undo.
+const SEOJUICE_PLUGIN_VERSION = '2.7.1';
 const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
 const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
 const SEOJUICE_CACHE_TTL = 21600;
@@ -2545,12 +2547,13 @@ function seojuice_apply_url_replace(string $content, int $cs_id, array $payload)
             $el->setAttribute('data-seojuice-cs', $cs_str);
             $changed++;
         } else {
-            // action === 'unlink': capture outer HTML then remove the element.
-            $el_html = $dom->saveHTML($el);
+            // action === 'unlink': capture EACH matched element's HTML in document
+            // order so revert/cleanup can reinsert every occurrence, not just the first.
             if ($before === null) {
                 $before = array('action' => 'unlink', 'tag' => $tag, 'attr' => $attr,
-                                'old_url' => $old_url, 'before_html' => $el_html);
+                                'before_htmls' => array());
             }
+            $before['before_htmls'][] = $dom->saveHTML($el);
             $comment = $dom->createComment(' seojuice-cs=' . $cs_str . ' deleted ');
             $el->parentNode->replaceChild($comment, $el);
             $changed++;
@@ -2624,10 +2627,18 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
             }
         }
     } else {
-        // action === 'unlink': find the comment marker and reinsert the element.
+        // action === 'unlink': find every comment marker and reinsert all elements.
         $needle = 'seojuice-cs=' . $cs_id . ' deleted';
-        $before_html = isset($b['before_html']) ? (string) $b['before_html'] : '';
-        if (strpos($content, $needle) !== false && $before_html !== '') {
+        // Backward-compat: 2.7.0 backups store a single 'before_html' string;
+        // 2.7.1+ store an ordered 'before_htmls' array. Resolve to a list.
+        if (!empty($b['before_htmls']) && is_array($b['before_htmls'])) {
+            $htmls = $b['before_htmls'];
+        } elseif (!empty($b['before_html']) && is_string($b['before_html'])) {
+            $htmls = array($b['before_html']);
+        } else {
+            $htmls = array();
+        }
+        if (strpos($content, $needle) !== false && !empty($htmls)) {
             $dom = new DOMDocument();
             $prev = libxml_use_internal_errors(true);
             $dom->loadHTML(
@@ -2639,12 +2650,18 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
             if ($root) {
                 $xpath = new DOMXPath($dom);
                 $comments = $xpath->query('//comment()[contains(., "' . $needle . '")]', $root);
-                if ($comments && $comments->length > 0) {
-                    $marker_node = $comments->item(0);
+                // Snapshot comment nodes into a PHP array BEFORE mutating the DOM —
+                // replacing a node mutates the live DOMNodeList and corrupts iteration.
+                $comment_nodes = ($comments && $comments->length > 0)
+                    ? iterator_to_array($comments, false)
+                    : array();
+                $pairs = min(count($comment_nodes), count($htmls));
+                for ($i = 0; $i < $pairs; $i++) {
+                    $marker_node = $comment_nodes[$i];
                     $tmp = new DOMDocument();
                     $p2  = libxml_use_internal_errors(true);
                     $tmp->loadHTML(
-                        '<?xml encoding="UTF-8" ?><div id="f">' . $before_html . '</div>',
+                        '<?xml encoding="UTF-8" ?><div id="f">' . $htmls[$i] . '</div>',
                         LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
                     );
                     libxml_clear_errors(); libxml_use_internal_errors($p2);
@@ -2657,10 +2674,10 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
                     } else {
                         $marker_node->parentNode->removeChild($marker_node);
                     }
-                    $out = '';
-                    foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
-                    $new_content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
                 }
+                $out = '';
+                foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+                $new_content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
             }
         }
     }
