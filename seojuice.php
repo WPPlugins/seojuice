@@ -3,10 +3,10 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.6.0
+Version: 2.7.2
 Author URI: https://seojuice.io
 License: GPLv2
-Requires at least: 5.0
+Requires at least: 6.1
 Tested up to: 7.0
 Requires PHP: 7.4
 */
@@ -30,9 +30,25 @@ require_once __DIR__ . '/includes/footprint.php';
 // for drift-aware revert without touching footprint.php.
 // Changelog 2.7.1: unlink revert/cleanup now restores EVERY removed occurrence of a
 //   repeated broken URL (was: only the first), preventing silent content loss on undo.
-const SEOJUICE_PLUGIN_VERSION = '2.7.1';
-const SEOJUICE_API_BASE = 'https://smart.seojuice.io';
-const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect';
+// Changelog 2.7.2: a SEOJuice outage no longer disconnects your site. The Connect
+//   button used to delete the delivery key on any failure — including a transport
+//   error or a garbled response from our servers — which permanently 403'd every
+//   delivery until a manual reconnect. It now only clears the key on a
+//   user-initiated disconnect; every other failure keeps the key and asks you to
+//   retry. The "API not configured" error also now tells SEOJuice's servers
+//   whether that happened because of a lost key (site still connected) or
+//   because you disconnected on purpose, so an automatic repair never
+//   silently reconnects a site you meant to leave disconnected.
+const SEOJUICE_PLUGIN_VERSION = '2.7.2';
+// API base defaults to production. Overridable (before the plugin loads, e.g.
+// via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
+// so a self-hosted proxy or an e2e harness can point the plugin at a local
+// suggestions backend without editing plugin source.
+if (!defined('SEOJUICE_API_BASE')) {
+    $seojuice_api_base_env = getenv('SEOJUICE_API_BASE');
+    define('SEOJUICE_API_BASE', $seojuice_api_base_env ?: 'https://smart.seojuice.io');
+}
+const SEOJUICE_CONNECT_ENDPOINT = '/api/wordpress/connect/';
 const SEOJUICE_CACHE_TTL = 21600;
 const SEOJUICE_MODE_SSR = 'ssr';
 const SEOJUICE_MODE_SNIPPET = 'snippet';
@@ -577,6 +593,88 @@ function seojuice_replace_or_inject_tag(string $html, string $find_pattern, stri
     return preg_replace('/<\/head>/i', $new_tag . "\n</head>", $html, 1);
 }
 
+/**
+ * Normalize a decoded JSON-LD payload into a flat list of node arrays.
+ * Handles the three shapes schema.org allows: a single node (has '@type'),
+ * a '@graph' wrapper, or an already-flat list of nodes.
+ */
+function seojuice_normalize_schema_nodes($decoded): array {
+    if (!is_array($decoded)) {
+        return array();
+    }
+    if (isset($decoded['@type'])) {
+        return array($decoded);
+    }
+    if (isset($decoded['@graph']) && is_array($decoded['@graph'])) {
+        return $decoded['@graph'];
+    }
+    return $decoded;
+}
+
+/**
+ * Collect every '@type' already present in the page's existing
+ * <script type="application/ld+json"> blocks. Malformed blocks are
+ * skipped, never fatal.
+ */
+function seojuice_existing_schema_types(string $html): array {
+    $types = array();
+
+    if (!preg_match_all('/<script[^>]+type=["\']application\/ld\+json["\'][^>]*>(.*?)<\/script>/is', $html, $matches)) {
+        return $types;
+    }
+
+    foreach ($matches[1] as $block) {
+        $decoded = json_decode(trim($block), true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            continue;
+        }
+
+        foreach (seojuice_normalize_schema_nodes($decoded) as $node) {
+            if (!is_array($node) || !isset($node['@type'])) {
+                continue;
+            }
+            foreach ((array) $node['@type'] as $type) {
+                if (is_string($type) && $type !== '') {
+                    $types[$type] = true;
+                }
+            }
+        }
+    }
+
+    return array_keys($types);
+}
+
+/**
+ * Keep only the nodes whose '@type' is not already covered by $present.
+ * A node with an array '@type' is considered present only if ALL of its
+ * types are already present. Nodes with no '@type' are always kept.
+ */
+function seojuice_filter_missing_schema_nodes(array $nodes, array $present): array {
+    $present_lookup = array_fill_keys($present, true);
+    $missing = array();
+
+    foreach ($nodes as $node) {
+        if (!is_array($node) || !isset($node['@type'])) {
+            $missing[] = $node;
+            continue;
+        }
+
+        $all_present = true;
+        foreach ((array) $node['@type'] as $type) {
+            if (!is_string($type) || !isset($present_lookup[$type])) {
+                $all_present = false;
+                break;
+            }
+        }
+
+        if (!$all_present) {
+            $missing[] = $node;
+        }
+    }
+
+    return $missing;
+}
+
 function seojuice_inject_meta_tags(string $html, array $api_data): string {
     $meta_tags = array(
         array(
@@ -624,14 +722,26 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
         }
     }
 
-    // Structured data: always append (don't replace existing JSON-LD blocks)
+    // Structured data: gap-fill only — inject nodes whose @type the page
+    // doesn't already ship (via theme/Yoast/etc), never duplicate one.
     if (isset($api_data['structured_data']) && !empty($api_data['structured_data']) && $api_data['structured_data'] !== 'null') {
         $structured_data = json_decode($api_data['structured_data'], true);
         if ($structured_data && json_last_error() === JSON_ERROR_NONE) {
-            $new_schema = '<script type="application/ld+json">' .
-                         wp_json_encode($structured_data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) .
-                         '</script>';
-            $html = preg_replace('/<\/head>/i', $new_schema . "\n</head>", $html, 1);
+            $nodes = seojuice_normalize_schema_nodes($structured_data);
+            $present_types = seojuice_existing_schema_types($html);
+            $missing_nodes = seojuice_filter_missing_schema_nodes($nodes, $present_types);
+
+            if (!empty($missing_nodes)) {
+                // JSON_HEX_TAG neutralizes a literal </script> inside any
+                // string value (e.g. a UGC-derived breadcrumb label), which
+                // would otherwise break out of this <script> block — stored
+                // XSS on every SSR render. JSON_UNESCAPED_SLASHES alone does
+                // NOT protect against that.
+                $new_schema = '<script type="application/ld+json">' .
+                             wp_json_encode($missing_nodes, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) .
+                             '</script>';
+                $html = preg_replace('/<\/head>/i', $new_schema . "\n</head>", $html, 1);
+            }
         }
     }
 
@@ -1031,9 +1141,7 @@ function seojuice_render_settings_page(): void {
     
     if (isset($_POST['seojuice_disconnect'])) {
         check_admin_referer('seojuice_disconnect_nonce');
-        delete_option('seojuice_api_key');
-        delete_option('seojuice_connected');
-        echo '<div class="notice notice-success"><p>Disconnected from SEOJuice successfully!</p></div>';
+        seojuice_handle_disconnect();
     }
     
     if (isset($_POST['seojuice_save_autopublish_settings'])) {
@@ -1556,7 +1664,18 @@ function seojuice_rest_permission_check($request) {
     $stored_key = get_option('seojuice_api_key');
 
     if (empty($stored_key)) {
-        return new WP_Error('rest_not_configured', 'SEOJuice API is not configured on this site.', array('status' => 403));
+        // `rest_not_configured` fires for two very different reasons: an
+        // outage destroyed the key (seojuice_connected stays true — this
+        // site still considers itself connected) or the admin pressed
+        // Disconnect (seojuice_handle_disconnect clears both options, so
+        // this is false). Surface that distinction — boolean only, nothing
+        // else — so a server-side repair can tell "re-provision" apart from
+        // "the customer opted out; leave it alone."
+        return new WP_Error(
+            'rest_not_configured',
+            'SEOJuice API is not configured on this site.',
+            array('status' => 403, 'site_connected' => (bool) get_option('seojuice_connected', false))
+        );
     }
 
     if (empty($api_key)) {
@@ -1664,7 +1783,6 @@ function seojuice_rest_publish_post($request) {
                 'meta_value' => $suggestion_id,
                 'numberposts' => 1,
                 'fields' => 'ids',
-                'suppress_filters' => true,
             ));
             if (!empty($existing)) {
                 $existing_id = intval($existing[0]);
@@ -2062,6 +2180,15 @@ function seojuice_rest_delete_post($request) {
 }
 
 
+// Being unreachable says nothing about whether the delivery key is valid, so
+// this function only ever clears seojuice_api_key on the user's own explicit
+// disconnect (seojuice_handle_disconnect). Every failure path below —
+// transport error, a non-JSON body, a `success: false` response, or a local
+// exception — keeps the key and asks the admin to retry instead. The connect
+// endpoint has no dedicated "this key is invalid" signal today (its
+// `success: false` shape is shared by rate-limiting, an unrecognized domain,
+// and every other rejection reason), so there is nothing safe to match on;
+// inventing one would just reintroduce this bug in a narrower form.
 function seojuice_handle_connection(): void {
     try {
         $api_key = 'sj_' . bin2hex(random_bytes(16));
@@ -2093,16 +2220,24 @@ function seojuice_handle_connection(): void {
         ));
 
         if (is_wp_error($response)) {
-            delete_option('seojuice_api_key');
-            echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($response->get_error_message()) . '</p></div>';
+            seojuice_log_error('Connect request failed (transport)', array(
+                'error_code' => $response->get_error_code(),
+                'error' => $response->get_error_message(),
+            ));
+            echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($response->get_error_message()) . ' This may be temporary — please try again in a few minutes.</p></div>';
             return;
         }
 
-        $body = json_decode(wp_remote_retrieve_body($response), true);
+        $status_code = wp_remote_retrieve_response_code($response);
+        $raw_body = wp_remote_retrieve_body($response);
+        $body = json_decode($raw_body, true);
 
         if (!is_array($body)) {
-            delete_option('seojuice_api_key');
-            echo '<div class="notice notice-error"><p>Connection failed: Invalid response from SEOJuice.</p></div>';
+            seojuice_log_error('Connect response was not JSON', array(
+                'status' => $status_code,
+                'body' => substr($raw_body, 0, 200),
+            ));
+            echo '<div class="notice notice-error"><p>Connection failed: Unexpected response from SEOJuice (status ' . intval($status_code) . '). This may be temporary — please try again in a few minutes.</p></div>';
             return;
         }
 
@@ -2113,17 +2248,26 @@ function seojuice_handle_connection(): void {
             $dashboard_url = $body['dashboard_url'] ?? SEOJUICE_API_BASE;
             echo '<div class="notice notice-success"><p>Connected successfully! <a href="' . esc_url($dashboard_url) . '" target="_blank">Configure auto-publish settings</a></p></div>';
         } else {
-            delete_option('seojuice_api_key');
-
             $error_message = $body['message'] ?? 'Unknown error occurred';
+            seojuice_log_error('Connect rejected', array(
+                'status' => $status_code,
+                'message' => $error_message,
+            ));
             echo '<div class="notice notice-error"><p>Connection failed: ' . esc_html($error_message) . '</p></div>';
         }
     } catch (Exception $e) {
-        delete_option('seojuice_api_key');
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Connection error logging
         error_log('SEOJuice connection error: ' . $e->getMessage());
         echo '<div class="notice notice-error"><p>Connection failed due to an unexpected error. Please try again or contact support.</p></div>';
     }
+}
+
+// User-initiated disconnect — the one place the delivery key should still be
+// deleted: the admin explicitly asked to stop delivery on this site.
+function seojuice_handle_disconnect(): void {
+    delete_option('seojuice_api_key');
+    delete_option('seojuice_connected');
+    echo '<div class="notice notice-success"><p>Disconnected from SEOJuice successfully!</p></div>';
 }
 
 // === SEOJuice persistent-delivery spine (v2.2.0) ===
