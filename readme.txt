@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.7.2
+Stable tag: 2.7.5
 Requires at least: 6.1
 Tested up to: 7.0
 Requires PHP: 7.4
@@ -137,6 +137,11 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.7.5 =
+* Improved: approved changes now appear on your site right away instead of waiting for the plugin's page cache to expire.
+* Improved: homepage edits and page-level edits apply more reliably.
+* Maintenance and security hardening.
 
 = 2.7.2 =
 * Fixed: a SEOJuice outage no longer disconnects your site. Previously, if the Connect button couldn't reach SEOJuice — or got back a garbled response from a proxy or CDN — the plugin threw away its own delivery key, silently blocking every optimization until someone reconnected by hand. Being unreachable says nothing about whether your key is valid, so the key is now only cleared when you click Disconnect yourself.

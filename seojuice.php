@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.7.2
+Version: 2.7.5
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.1
@@ -39,7 +39,11 @@ require_once __DIR__ . '/includes/footprint.php';
 //   whether that happened because of a lost key (site still connected) or
 //   because you disconnected on purpose, so an automatic repair never
 //   silently reconnects a site you meant to leave disconnected.
-const SEOJUICE_PLUGIN_VERSION = '2.7.2';
+// Changelog 2.7.5: cache-clear now also drops the scheme-swapped cache key, so a
+//   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
+//   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
+//   so meta_update changes targeting the homepage can resolve a post id.
+const SEOJUICE_PLUGIN_VERSION = '2.7.5';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -584,6 +588,49 @@ function seojuice_clear_all_caches(): bool {
     delete_transient('seojuice_cache_count');
 
     return $deleted !== false;
+}
+
+function seojuice_scheme_swapped_url(string $url): string {
+    if (strpos($url, 'https://') === 0) {
+        return 'http://' . substr($url, 8);
+    }
+    if (strpos($url, 'http://') === 0) {
+        return 'https://' . substr($url, 7);
+    }
+    return $url;
+}
+
+function seojuice_clear_url_cache(string $url): int {
+    // A rejected-scheme or whitespace-only entry normalizes to '' via
+    // esc_url_raw(); without this guard it still burns two option lookups
+    // probing md5('') and md5('/') for nothing — up to 400 per capped request.
+    if ($url === '') {
+        return 0;
+    }
+    // The runtime caches per page URL (seojuice_cache_api_data); the same page can
+    // be requested with or without a trailing slash, so drop both keys.
+    // seojuice_get_current_url() derives the scheme from is_ssl(), which reads
+    // false behind a TLS-terminating proxy — the runtime then self-caches under
+    // an http:// key even though the site (and our crawler) is https://. Add
+    // the scheme-swapped counterpart of every trailing-slash variant so a
+    // proxied-HTTPS site's clear isn't a silent no-op against a key it never
+    // wrote.
+    // Returns the number of variants that actually held an entry (object cache
+    // or transient) — a syntactically-accepted URL that was never cached
+    // returns 0, so callers can report a real hit count instead of just an
+    // accepted-count (F4).
+    $slash_variants = array($url, rtrim($url, '/'), rtrim($url, '/') . '/');
+    $variants = array_merge($slash_variants, array_map('seojuice_scheme_swapped_url', $slash_variants));
+    $hits = 0;
+    foreach (array_unique($variants) as $variant) {
+        $cache_key = 'seojuice_api_' . md5($variant);
+        $object_hit = wp_cache_delete($cache_key, 'seojuice');
+        $transient_hit = delete_transient($cache_key);
+        if ($object_hit || $transient_hit) {
+            $hits++;
+        }
+    }
+    return $hits;
 }
 
 function seojuice_replace_or_inject_tag(string $html, string $find_pattern, string $new_tag): string {
@@ -1510,7 +1557,19 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_status',
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
-    
+
+    register_rest_route('seojuice/v1', '/front-page', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_get_front_page',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
+    register_rest_route('seojuice/v1', '/cache/clear', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_clear_cache',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
     register_rest_route('seojuice/v1', '/publish', array(
         'methods' => 'POST',
         'callback' => 'seojuice_rest_publish_post',
@@ -1562,6 +1621,26 @@ function seojuice_register_rest_routes(): void {
     register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)/revert', array(
         'methods' => 'POST',
         'callback' => 'seojuice_rest_revert_changes',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
+    // C-2: targeted persisted-id lookup — lets the spine verify "did our write
+    // land?" against the plugin's own registry instead of scraping the
+    // rendered page (which a page builder / cache can legitimately not show).
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)/persisted-ids', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_get_persisted_ids',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
+    // C-1's compensating action for a `not_rendered` verdict: drop ids from the
+    // persisted registry WITHOUT touching post_content, so the runtime
+    // `/suggestions` filter (seojuice_filter_persisted_from_api_data) stops
+    // excluding them. Deliberately NOT the same as /revert, which restores
+    // before_state and strips body markup.
+    register_rest_route('seojuice/v1', '/posts/(?P<id>\d+)/drop-persisted', array(
+        'methods' => 'POST',
+        'callback' => 'seojuice_rest_drop_persisted',
         'permission_callback' => 'seojuice_rest_permission_check',
         'args' => array(
             'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
@@ -1708,7 +1787,7 @@ function seojuice_rest_status($request) {
         return new WP_REST_Response(array(
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
-            'capabilities' => array('persistent_apply', 'footer_backlink', 'url_replace'),
+            'capabilities' => array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear'),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -1718,6 +1797,71 @@ function seojuice_rest_status($request) {
             'message' => 'Status check failed',
         ), 500);
     }
+}
+
+function seojuice_rest_get_front_page($request) {
+    // D2 follow-up (spec): a static front page has no slug in its own URL —
+    // "/" never resolves through the ordinary slug lookup — but its post id
+    // IS a static WP option, not a mystery. Lets the spine resolve meta_update
+    // changesets targeting the site root instead of leaving them permanently
+    // unresolvable.
+    try {
+        $show_on_front = get_option('show_on_front');
+        $page_on_front = (int) get_option('page_on_front');
+        return new WP_REST_Response(array(
+            'show_on_front' => $show_on_front,
+            'page_on_front' => ($show_on_front === 'page' && $page_on_front) ? $page_on_front : null,
+        ), 200);
+    } catch (Exception $e) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
+        error_log('SEOJuice: Front page lookup error - ' . $e->getMessage());
+        return new WP_REST_Response(array(
+            'status' => 'error',
+            'message' => 'Front page lookup failed',
+        ), 500);
+    }
+}
+
+function seojuice_rest_clear_cache($request) {
+    // F1: a POST whose Content-Type is rewritten/stripped by a WAF or proxy makes
+    // WP_REST_Request::get_param('urls') return null (JSON params are only in the
+    // lookup order under a JSON content type) — that used to fall into the
+    // "!is_array" branch and silently flush the entire site cache. Flush-all is
+    // now only reachable via an explicit `all` flag, which GET/query params
+    // (always in the lookup order) can still carry even when Content-Type is lost.
+    $urls = $request->get_param('urls');
+    $all  = $request->get_param('all');
+    if ($all === true || $all === '1' || $all === 'true') {
+        seojuice_clear_all_caches();
+        return new WP_REST_Response(array('cleared' => -1), 200);
+    }
+    if (!is_array($urls) || count($urls) === 0) {
+        return new WP_REST_Response(array(
+            'code' => 'rest_missing_urls',
+            'message' => 'urls must be a non-empty array; pass all=true to clear everything.',
+        ), 400);
+    }
+    // F2: each URL costs several wp_options reads/writes; reject an oversized
+    // list before the loop rather than array_slice-ing it, so a rejection never
+    // performs partial work the caller can't tell apart from a real clear.
+    if (count($urls) > 200) {
+        return new WP_REST_Response(array(
+            'code' => 'rest_too_many_urls',
+            'message' => 'At most 200 urls per request.',
+        ), 400);
+    }
+    // F4: 'cleared' counts strings accepted for processing; 'hits' counts
+    // variants that actually existed in cache — a scheme-less, relative or
+    // rejected-scheme URL is accepted but scores 0 hits, not a phantom clear.
+    $cleared = 0;
+    $hits = 0;
+    foreach ($urls as $url) {
+        if (is_string($url) && $url !== '') {
+            $cleared++;
+            $hits += seojuice_clear_url_cache(esc_url_raw($url));
+        }
+    }
+    return new WP_REST_Response(array('cleared' => $cleared, 'hits' => $hits), 200);
 }
 
 function seojuice_rest_publish_post($request) {
@@ -2005,10 +2149,75 @@ function seojuice_get_owned_post(int $post_id, int $request_website_id = 0) {
     return $post;
 }
 
+// P-1: apply/revert/get_post/persisted-ids target content_patch surgical writes,
+// whose entire corpus is CLIENT-authored pages — pages that never carry
+// `_seojuice_published` (that meta is written only by the SEOJuice-authored
+// publish flow). Gating those routes on it 404s every one of them. Ownership
+// for THESE routes means "in tenant scope for the requesting website", not
+// "created by us" — the API key already gates which site can call at all, and
+// seojuice_post_in_website_scope() still enforces cross-website isolation on a
+// shared/multisite install. seojuice_get_owned_post() (above) stays the strict
+// gate for update_post/delete_post, which mutate or destroy the whole post and
+// must only ever touch posts SEOJuice created.
+function seojuice_get_scoped_post(int $post_id, int $request_website_id = 0) {
+    $post = get_post($post_id);
+
+    if (!$post instanceof WP_Post) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    if ($post->post_status === 'trash') {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    if (!seojuice_post_in_website_scope($post_id, $request_website_id)) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'Post not found',
+        ), 404);
+    }
+
+    return $post;
+}
+
+function seojuice_rest_get_persisted_ids($request) {
+    $post_id = intval($request->get_param('id'));
+    $owned = seojuice_get_scoped_post($post_id, seojuice_request_website_id($request));
+    if ($owned instanceof WP_REST_Response) {
+        return $owned;
+    }
+    return new WP_REST_Response(array(
+        'persisted_ids' => seojuice_get_persisted_ids($post_id),
+    ), 200);
+}
+
+function seojuice_rest_drop_persisted($request) {
+    $post_id = intval($request->get_param('id'));
+    $owned = seojuice_get_scoped_post($post_id, seojuice_request_website_id($request));
+    if ($owned instanceof WP_REST_Response) {
+        return $owned;
+    }
+    $params = $request->get_json_params();
+    $ids = isset($params['changeset_ids']) && is_array($params['changeset_ids'])
+        ? array_map('intval', $params['changeset_ids']) : array();
+    foreach ($ids as $cs_id) {
+        seojuice_drop_persisted($post_id, $cs_id);
+    }
+    return new WP_REST_Response(array('success' => true, 'dropped' => $ids), 200);
+}
+
 function seojuice_rest_get_post($request) {
     try {
         $post_id = intval($request->get_param('id'));
-        $post = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
+        // P-1: scoped, not owned — content_patch's read-back proof targets
+        // client-authored pages, which never carry `_seojuice_published`.
+        $post = seojuice_get_scoped_post($post_id, seojuice_request_website_id($request));
 
         if ($post instanceof WP_REST_Response) {
             return $post;
@@ -2975,7 +3184,9 @@ function seojuice_split_linkable_segments(string $content): array {
 function seojuice_rest_apply_changes($request) {
     $post_id = intval($request->get_param('id'));
     $request_website_id = seojuice_request_website_id($request);
-    $owned = seojuice_get_owned_post($post_id, $request_website_id);
+    // P-1: scoped, not owned — content_patch's entire corpus is client-authored
+    // pages, which never carry `_seojuice_published`.
+    $owned = seojuice_get_scoped_post($post_id, $request_website_id);
     if ($owned instanceof WP_REST_Response) {
         return $owned;
     }
@@ -3150,12 +3361,18 @@ function seojuice_rest_apply_changes($request) {
         seojuice_mark_persisted($post_id, $persisted_ids);
     }
 
+    $permalink = get_permalink($post_id);
+    if (is_string($permalink) && $permalink !== '') {
+        seojuice_clear_url_cache($permalink);
+    }
+
     return new WP_REST_Response(array('success' => true, 'results' => $results), 200);
 }
 
 function seojuice_rest_revert_changes($request) {
     $post_id = intval($request->get_param('id'));
-    $owned   = seojuice_get_owned_post($post_id, seojuice_request_website_id($request));
+    // P-1: scoped, not owned — same reasoning as /apply above.
+    $owned   = seojuice_get_scoped_post($post_id, seojuice_request_website_id($request));
     if ($owned instanceof WP_REST_Response) {
         return $owned;
     }
@@ -3197,6 +3414,11 @@ function seojuice_rest_revert_changes($request) {
             }
         }
         $reverted[] = $cs_id;
+    }
+
+    $permalink = get_permalink($post_id);
+    if (is_string($permalink) && $permalink !== '') {
+        seojuice_clear_url_cache($permalink);
     }
 
     return new WP_REST_Response(array('success' => true, 'reverted' => $reverted), 200);
