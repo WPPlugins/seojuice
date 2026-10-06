@@ -336,11 +336,20 @@ if (typeof window.SEOJuice === 'undefined') {
           
             // We don't need the query parameters in the URL
             const cleanPageUrl = pageUrl.split('?')[0];
+            // AI assistants (Gemini, ChatGPT) tag links with utm_source and often
+            // send no referrer; the tag is the only signal of where the visit came from.
+            let utmSource = '';
+            try {
+              utmSource = new URL(pageUrl).searchParams.get('utm_source') || '';
+            } catch (e) {}
   
             const viewUrl = new URL('https://smart.seojuice.io/views');
             viewUrl.searchParams.set('url', cleanPageUrl);
             viewUrl.searchParams.set('referrer', referrer);
             viewUrl.searchParams.set('user_agent', userAgent);
+            if (utmSource) {
+              viewUrl.searchParams.set('utm_source', utmSource.slice(0, 200));
+            }
   
             fetch(viewUrl.toString()).catch(() => {});
           } catch (error) {}
