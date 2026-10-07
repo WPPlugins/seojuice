@@ -4,6 +4,65 @@
 
 if (!defined('ABSPATH')) { exit; }
 
+// update_post_meta() unslashes its value (core expects slashed data), recursively
+// for arrays. Every plugin meta write goes through here so backslashes in JSON
+// strings and array values survive.
+function seojuice_update_post_meta($post_id, $key, $value) {
+    return update_post_meta($post_id, $key, wp_slash($value));
+}
+
+// wp_update_post() unslashes its input (core expects slashed data). Every plugin
+// write goes through here so backslashes in post content/titles survive a save.
+function seojuice_update_post(array $data, $wp_error = false) {
+    return wp_update_post(wp_slash($data), $wp_error);
+}
+
+// Multiset of "tag|attribute" keys (plus "tag|" once per element) for a body.
+function seojuice_markup_signature(string $content): array {
+    $sig = array();
+    $tp = new WP_HTML_Tag_Processor($content);
+    while ($tp->next_tag()) {
+        $tag = strtolower((string) $tp->get_tag());
+        $sig[$tag . '|'] = ($sig[$tag . '|'] ?? 0) + 1;
+        foreach ((array) $tp->get_attribute_names_with_prefix('') as $name) {
+            $key = $tag . '|' . strtolower((string) $name);
+            $sig[$key] = ($sig[$key] ?? 0) + 1;
+        }
+    }
+    return $sig;
+}
+
+// First tag or attribute that WordPress's save-time kses filter would remove from
+// $content, as "tag" or "tag[attr]"; null when kses keeps all markup. Entity, quote
+// and whitespace normalisation never counts. When the markup cannot be judged
+// (no tag processor) answers 'unknown' so callers do not save.
+function seojuice_kses_first_loss(string $content): ?string {
+    if (!function_exists('wp_filter_post_kses') || has_filter('content_save_pre', 'wp_filter_post_kses') === false) {
+        return null;
+    }
+    if (!class_exists('WP_HTML_Tag_Processor')) {
+        return 'unknown';
+    }
+    $after = wp_unslash(wp_filter_post_kses(wp_slash($content)));
+    $before_sig = seojuice_markup_signature($content);
+    $after_sig  = seojuice_markup_signature((string) $after);
+    foreach ($before_sig as $key => $n) {
+        if (($after_sig[$key] ?? 0) < $n) {
+            list($tag, $attr) = explode('|', $key, 2);
+            return $attr === '' ? $tag : $tag . '[' . $attr . ']';
+        }
+    }
+    return null;
+}
+
+// True when saving $content through wp_update_post would make kses remove markup.
+// Plugin REST requests run with no current user, so core applies kses to every
+// post_content save; markup the author was allowed to save (iframe, script, form,
+// svg) would be stripped. Callers skip the save instead of damaging the post.
+function seojuice_save_would_strip_content(string $content): bool {
+    return seojuice_kses_first_loss($content) !== null;
+}
+
 function seojuice_shared_meta_keys(): array {
     return array('_yoast_wpseo_metadesc', '_aioseop_description', 'rank_math_description', '_seopress_titles_desc');
 }
@@ -24,7 +83,7 @@ function seojuice_mark_persisted(int $post_id, array $ids): void {
     $merged = array_merge(seojuice_get_persisted_ids($post_id), array_map('intval', $ids));
     $merged = array_values(array_unique($merged));
     sort($merged);
-    update_post_meta($post_id, '_seojuice_persisted', wp_json_encode($merged));
+    seojuice_update_post_meta($post_id, '_seojuice_persisted', wp_json_encode($merged));
 }
 
 function seojuice_drop_persisted(int $post_id, int $id): void {
@@ -32,7 +91,7 @@ function seojuice_drop_persisted(int $post_id, int $id): void {
         seojuice_get_persisted_ids($post_id),
         static function ($existing) use ($id) { return (int) $existing !== (int) $id; }
     ));
-    update_post_meta($post_id, '_seojuice_persisted', wp_json_encode($remaining));
+    seojuice_update_post_meta($post_id, '_seojuice_persisted', wp_json_encode($remaining));
 }
 
 function seojuice_filter_persisted_from_api_data(array $api_data, array $persisted_ids): array {
@@ -54,7 +113,30 @@ function seojuice_filter_persisted_from_api_data(array $api_data, array $persist
     return $api_data;
 }
 
-function seojuice_remove_persisted_from_content(string $content, int $cs_id): string {
+function seojuice_collapse_ws(string $s): string {
+    return trim((string) preg_replace('/\s+/u', ' ', $s));
+}
+
+// True only for the exact shape seojuice_insert_tagged_link writes: href, class exactly
+// "seojuice-link", the marker, and text-only children.
+function seojuice_is_canonical_inserted_link(DOMElement $node): bool {
+    if ($node->getAttribute('class') !== 'seojuice-link') { return false; }
+    foreach ($node->attributes as $attr) {
+        if ($attr->name === 'href' || $attr->name === 'data-seojuice-cs') { continue; }
+        if ($attr->name === 'class' && $attr->value === 'seojuice-link') { continue; }
+        return false;
+    }
+    foreach ($node->childNodes as $child) {
+        if ($child->nodeType !== XML_TEXT_NODE) { return false; }
+    }
+    return true;
+}
+
+// Unproven means keep. Removes an element only when $wrote_text proves SEOJuice inserted
+// it and its text is unchanged; unwraps only the canonical inserted link; otherwise
+// strips just the marker. $outcome: removed|unwrapped|marker_stripped|absent.
+function seojuice_remove_persisted_from_content(string $content, int $cs_id, ?string $wrote_text = null, ?string &$outcome = null): string {
+    $outcome = 'absent';
     if (strpos($content, 'data-seojuice-cs="' . $cs_id . '"') === false) {
         return $content;
     }
@@ -73,15 +155,27 @@ function seojuice_remove_persisted_from_content(string $content, int $cs_id): st
     }
     $xpath = new DOMXPath($dom);
     $nodes = $xpath->query('//' . '*[@data-seojuice-cs="' . $cs_id . '"]');
+    $seen = array();
     foreach (iterator_to_array($nodes) as $node) {
-        if (strtolower($node->nodeName) === 'a') {
+        if (!($node instanceof DOMElement)) { continue; }
+        $is_a = strtolower($node->nodeName) === 'a';
+        if ($is_a && seojuice_is_canonical_inserted_link($node)) {
             while ($node->firstChild) {
                 $node->parentNode->insertBefore($node->firstChild, $node);
             }
             $node->parentNode->removeChild($node);
-        } else {
+            $seen['unwrapped'] = true;
+        } elseif (!$is_a && $wrote_text !== null
+            && seojuice_collapse_ws($node->textContent) === seojuice_collapse_ws($wrote_text)) {
             $node->parentNode->removeChild($node);
+            $seen['removed'] = true;
+        } else {
+            $node->removeAttribute('data-seojuice-cs');
+            $seen['marker_stripped'] = true;
         }
+    }
+    foreach (array('marker_stripped', 'removed', 'unwrapped') as $o) {
+        if (isset($seen[$o])) { $outcome = $o; break; }
     }
 
     $out = '';
@@ -114,7 +208,7 @@ function seojuice_record_meta_version(int $post_id, int $cs_id, array $before, s
     $entry = array('cs' => $cs_id, 'ts' => time(), 'before' => $before, 'after' => $after);
     if (!empty($wrote)) { $entry['wrote'] = $wrote; }
     $h[] = $entry;
-    update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
+    seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
 
 function seojuice_record_field_version(int $post_id, int $cs_id, string $field, $before_value, $wrote_value = null): void {
@@ -125,7 +219,7 @@ function seojuice_record_field_version(int $post_id, int $cs_id, string $field, 
     );
     if ($wrote_value !== null) { $entry['wrote_fields'] = array($field => $wrote_value); }
     $h[] = $entry;
-    update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
+    seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
 
 function seojuice_record_content_diff_version(int $post_id, int $cs_id, array $before): void {
@@ -136,7 +230,7 @@ function seojuice_record_content_diff_version(int $post_id, int $cs_id, array $b
     if (!empty($before['anchor'])) { $entry['anchor'] = $before['anchor']; }
     if (isset($before['wrote_text'])) { $entry['wrote_text'] = $before['wrote_text']; }
     $h[] = $entry;
-    update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
+    seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
 
 function seojuice_revert_changeset(int $post_id, int $cs_id): array {
@@ -144,6 +238,8 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
     $kept = array();
     $skipped = array();
     $content_diff_handled = false;
+    $outcome = null;
+    $blocked = false;
     foreach ($h as $entry) {
         if ((int) ($entry['cs'] ?? 0) !== $cs_id) { $kept[] = $entry; continue; }
         if (($entry['type'] ?? '') === 'content_diff') {
@@ -151,8 +247,15 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
             $post = get_post($post_id);
             if ($post) {
                 $res = seojuice_revert_content_diff($post->post_content, $entry, $cs_id, $entry['wrote_text'] ?? null);
-                if ($res['reverted']) { wp_update_post(array('ID' => $post_id, 'post_content' => $res['content'])); }
-                elseif (!empty($res['skipped'])) { $skipped[] = 'content'; }
+                if ($res['content'] !== $post->post_content && seojuice_save_would_strip_content((string) $post->post_content)) {
+                    $blocked = true;
+                    $outcome = 'blocked';
+                    $kept[] = $entry;
+                    continue;
+                }
+                if ($res['content'] !== $post->post_content) { seojuice_update_post(array('ID' => $post_id, 'post_content' => $res['content'])); }
+                if (!$res['reverted'] && !empty($res['skipped'])) { $skipped[] = 'content'; }
+                if (isset($res['outcome'])) { $outcome = $res['outcome']; }
             }
         }
         $wrote = (isset($entry['wrote']) && is_array($entry['wrote'])) ? $entry['wrote'] : null;
@@ -162,7 +265,7 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
                 $skipped[] = $key;
                 continue;
             }
-            if (!empty($rec['present'])) { update_post_meta($post_id, $key, $rec['value']); }
+            if (!empty($rec['present'])) { seojuice_update_post_meta($post_id, $key, $rec['value']); }
             else { delete_post_meta($post_id, $key); }
         }
         $wf = (isset($entry['wrote_fields']) && is_array($entry['wrote_fields'])) ? $entry['wrote_fields'] : null;
@@ -172,12 +275,12 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
                 $cur = ($post && $field === 'post_title') ? (string) $post->post_title : '';
                 if ($cur !== (string) $wf[$field]) { $skipped[] = $field; continue; }
             }
-            wp_update_post(array('ID' => $post_id, $field => $rec['value']));
+            seojuice_update_post(array('ID' => $post_id, $field => $rec['value']));
         }
     }
-    update_post_meta($post_id, '_seojuice_history', wp_json_encode($kept));
-    seojuice_drop_persisted($post_id, $cs_id);
-    return array('skipped' => $skipped, 'content_diff' => $content_diff_handled);
+    seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($kept));
+    if (!$blocked) { seojuice_drop_persisted($post_id, $cs_id); }
+    return array('skipped' => $skipped, 'content_diff' => $content_diff_handled, 'outcome' => $outcome);
 }
 
 // Alt text lives on the attachment (`_wp_attachment_image_alt`), not the content
@@ -189,46 +292,194 @@ function seojuice_get_alt_backups(int $post_id): array {
     return is_array($raw) ? $raw : array();
 }
 
-// Restore a single cs's prior attachment alt, drop its backup entry + persisted id.
-// Returns true if a backup existed and was restored.
-function seojuice_restore_alt_backup(int $post_id, int $cs_id): bool {
+// Raw (attr, value) URL pairs an <img> exposes: src, data-src, data-lazy-src,
+// data-original, and every srcset entry. Shared by the inline alt fill (apply) and
+// its revert, so both see the same "match" identity: "<attr>:<raw value>".
+function seojuice_img_url_pairs($tp): array {
+    $pairs = array();
+    foreach (array('src', 'data-src', 'data-lazy-src', 'data-original') as $attr) {
+        $v = $tp->get_attribute($attr);
+        if (is_string($v) && $v !== '') {
+            $pairs[] = array($attr, $v);
+        }
+    }
+    $ss = $tp->get_attribute('srcset');
+    if (is_string($ss) && $ss !== '') {
+        foreach (explode(',', $ss) as $entry) {
+            $parts = preg_split('/\s+/', trim($entry));
+            if (!empty($parts[0])) {
+                $pairs[] = array('srcset', $parts[0]);
+            }
+        }
+    }
+    return $pairs;
+}
+
+// Current alt of the tag as array(present, value). A bare `alt` attribute is
+// present with an empty value.
+function seojuice_img_alt_state($tp): array {
+    $v = $tp->get_attribute('alt');
+    if ($v === null) {
+        return array(false, '');
+    }
+    return array(true, is_string($v) ? $v : '');
+}
+
+// Inline entry revert: restore each item only where the matching <img> still
+// carries exactly the alt we wrote. An item records the index of its copy among
+// the images with the same match; that copy is tried first. If it exists but its
+// alt drifted, the item is kept (never re-pointed at another copy). If the copy
+// is gone (fewer matching images now), fall back to the first unconsumed copy
+// that still carries our alt. Returns array(content, restored_count).
+function seojuice_restore_inline_alt_items(string $content, array $items): array {
+    if (!class_exists('WP_HTML_Tag_Processor') || empty($items)) {
+        return array($content, 0);
+    }
+    $consumed = array(); // img ordinal => true
+    $restored = 0;
+    foreach ($items as $item) {
+        if (!is_array($item) || !isset($item['match'], $item['wrote_value'])) {
+            continue;
+        }
+        $match   = (string) $item['match'];
+        $wrote   = (string) $item['wrote_value'];
+        $present = !empty($item['prior_present']);
+        $prior   = isset($item['prior_value']) ? (string) $item['prior_value'] : '';
+        $want    = isset($item['index']) ? (int) $item['index'] : null;
+        // Pass 1: collect matching copies.
+        $tp  = new WP_HTML_Tag_Processor($content);
+        $ord = -1;
+        $copies = array(); // match-index => array(ordinal, alt_present, alt_value)
+        while ($tp->next_tag('img')) {
+            $ord++;
+            $hit = false;
+            foreach (seojuice_img_url_pairs($tp) as $pair) {
+                if ($pair[0] . ':' . $pair[1] === $match) { $hit = true; break; }
+            }
+            if (!$hit) { continue; }
+            list($has_alt, $cur) = seojuice_img_alt_state($tp);
+            $copies[] = array($ord, $has_alt, $cur);
+        }
+        $target = null;
+        if ($want !== null && isset($copies[$want])) {
+            $c = $copies[$want];
+            if (!isset($consumed[$c[0]]) && $c[1] && $c[2] === $wrote) { $target = $c[0]; }
+        } else {
+            foreach ($copies as $c) {
+                if (!isset($consumed[$c[0]]) && $c[1] && $c[2] === $wrote) { $target = $c[0]; break; }
+            }
+        }
+        if ($target === null) { continue; }
+        // Pass 2: edit the chosen ordinal.
+        $tp  = new WP_HTML_Tag_Processor($content);
+        $ord = -1;
+        while ($tp->next_tag('img')) {
+            $ord++;
+            if ($ord !== $target) { continue; }
+            if ($present) {
+                $tp->set_attribute('alt', $prior);
+                $content = $tp->get_updated_html();
+            } else {
+                $tp->remove_attribute('alt');
+                $after = $tp->get_updated_html();
+                // remove_attribute() leaves the whitespace that separated it; drop
+                // that one doubled space so the tag is byte-identical to the original.
+                $d = 0;
+                $n = min(strlen($content), strlen($after));
+                while ($d < $n && $content[$d] === $after[$d]) { $d++; }
+                if ($d > 0 && $d < strlen($after) && ctype_space($after[$d]) && ctype_space($after[$d - 1])) {
+                    $after = substr($after, 0, $d) . substr($after, $d + 1);
+                }
+                $content = $after;
+            }
+            break;
+        }
+        $consumed[$target] = true;
+        $restored++;
+    }
+    return array($content, $restored);
+}
+
+// Restore a single attachment-alt part (att_id/prior_alt/wrote_alt), drift-aware.
+function seojuice_restore_attachment_alt_part(array $part): bool {
+    $att_id = isset($part['att_id']) ? (int) $part['att_id'] : 0;
+    $prior  = isset($part['prior_alt']) ? (string) $part['prior_alt'] : '';
+    $wrote  = isset($part['wrote_alt']) ? (string) $part['wrote_alt'] : null;
+    if (!$att_id) {
+        return false;
+    }
+    // Drift-aware: if the client changed the alt after we wrote it, leave
+    // their value untouched. Old backups (no 'wrote_alt') restore
+    // unconditionally, preserving prior behavior.
+    $current = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
+    if ($wrote !== null && $current !== $wrote) {
+        return false; // client edited after us — skip the value restore
+    }
+    if ($prior === '') {
+        delete_post_meta($att_id, '_wp_attachment_image_alt');
+    } else {
+        seojuice_update_post_meta($att_id, '_wp_attachment_image_alt', $prior);
+    }
+    return true;
+}
+
+// Restore a single cs's prior alt, drop its backup entry + persisted id.
+// Entry shapes: legacy attachment `{att_id, prior_alt, wrote_alt}` and
+// `{kind:'inline', items:[...], attachment?:{...}}`. Returns the outcome:
+// 'restored' (something provably ours was put back), 'drift_kept' (a backup
+// existed but the customer's value was kept), 'absent' (no backup), 'blocked'
+// (the save would strip markup or failed; nothing changed, the backup stays).
+function seojuice_restore_alt_backup(int $post_id, int $cs_id): string {
     $backups = seojuice_get_alt_backups($post_id);
     $key = (string) $cs_id;
     if (!isset($backups[$key]) || !is_array($backups[$key])) {
-        return false;
+        return 'absent';
     }
-    $att_id = isset($backups[$key]['att_id']) ? (int) $backups[$key]['att_id'] : 0;
-    $prior  = isset($backups[$key]['prior_alt']) ? (string) $backups[$key]['prior_alt'] : '';
-    $wrote  = isset($backups[$key]['wrote_alt']) ? (string) $backups[$key]['wrote_alt'] : null;
-    if ($att_id) {
-        // Drift-aware: if the client changed the alt after we wrote it, leave
-        // their value untouched. Old backups (no 'wrote_alt') restore
-        // unconditionally, preserving prior behavior.
-        $current = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
-        if ($wrote !== null && $current !== $wrote) {
-            // client edited after us — skip the value restore
-        } elseif ($prior === '') {
-            delete_post_meta($att_id, '_wp_attachment_image_alt');
-        } else {
-            update_post_meta($att_id, '_wp_attachment_image_alt', $prior);
+    $entry = $backups[$key];
+    $restored = false;
+    if (isset($entry['kind']) && $entry['kind'] === 'inline') {
+        $post = get_post($post_id);
+        if ($post && isset($post->post_content) && !empty($entry['items']) && is_array($entry['items'])) {
+            list($new, $n) = seojuice_restore_inline_alt_items((string) $post->post_content, $entry['items']);
+            if ($new !== (string) $post->post_content) {
+                if (seojuice_save_would_strip_content((string) $post->post_content)) {
+                    return 'blocked';
+                }
+                $upd = seojuice_update_post(array('ID' => $post_id, 'post_content' => $new), true);
+                if (is_wp_error($upd) || !$upd) {
+                    // Save failed: nothing was restored, keep the backup for a retry.
+                    return 'blocked';
+                }
+            }
+            if ($n > 0) { $restored = true; }
         }
+        if (!empty($entry['attachment']) && is_array($entry['attachment'])) {
+            if (seojuice_restore_attachment_alt_part($entry['attachment'])) { $restored = true; }
+        }
+    } else {
+        $restored = seojuice_restore_attachment_alt_part($entry);
     }
     unset($backups[$key]);
     if (empty($backups)) {
         delete_post_meta($post_id, '_seojuice_alt_backups');
     } else {
-        update_post_meta($post_id, '_seojuice_alt_backups', $backups);
+        seojuice_update_post_meta($post_id, '_seojuice_alt_backups', $backups);
     }
     seojuice_drop_persisted($post_id, $cs_id);
-    return true;
+    return $restored ? 'restored' : 'drift_kept';
 }
 
-// Restore every recorded attachment alt for a post, then drop the backup meta.
-function seojuice_restore_all_alt_backups(int $post_id): void {
+// Restore every recorded alt for a post, then drop the backup meta.
+// Returns array('kept' => drift_kept count, 'blocked' => blocked count).
+function seojuice_restore_all_alt_backups(int $post_id): array {
+    $counts = array('kept' => 0, 'blocked' => 0);
     foreach (array_keys(seojuice_get_alt_backups($post_id)) as $cs_id) {
-        seojuice_restore_alt_backup($post_id, (int) $cs_id);
+        $o = seojuice_restore_alt_backup($post_id, (int) $cs_id);
+        if ($o === 'drift_kept') { $counts['kept']++; }
+        if ($o === 'blocked') { $counts['blocked']++; }
     }
     delete_post_meta($post_id, '_seojuice_alt_backups');
+    return $counts;
 }
 
 // attribute_set edits live in the post body but are tracked off the version log (no
@@ -265,7 +516,8 @@ function seojuice_xpath_literal(string $value): string {
 // Restore a single cs's prior attribute on the located body element, drop its backup
 // entry + persisted id. Re-parses FRESH body so it is drift-aware and order-independent:
 // no-op if the backup is absent or the element is gone.
-function seojuice_restore_attr_backup(int $post_id, int $cs_id): bool {
+function seojuice_restore_attr_backup(int $post_id, int $cs_id, ?string &$outcome = null): bool {
+    $outcome = null;
     $backups = seojuice_get_attr_backups($post_id);
     $key = (string) $cs_id;
     if (!isset($backups[$key]) || !is_array($backups[$key])) {
@@ -295,7 +547,11 @@ function seojuice_restore_attr_backup(int $post_id, int $cs_id): bool {
                 $out = '';
                 foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
                 $out = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
-                wp_update_post(array('ID' => $post_id, 'post_content' => $out));
+                if (seojuice_save_would_strip_content((string) $content)) {
+                    $outcome = 'blocked';
+                    return false;
+                }
+                seojuice_update_post(array('ID' => $post_id, 'post_content' => $out));
             }
         }
     }
@@ -304,18 +560,23 @@ function seojuice_restore_attr_backup(int $post_id, int $cs_id): bool {
     if (empty($backups)) {
         delete_post_meta($post_id, '_seojuice_attr_backups');
     } else {
-        update_post_meta($post_id, '_seojuice_attr_backups', $backups);
+        seojuice_update_post_meta($post_id, '_seojuice_attr_backups', $backups);
     }
     seojuice_drop_persisted($post_id, $cs_id);
     return true;
 }
 
 // Restore every recorded body-attribute edit for a post, then drop the backup meta.
-function seojuice_restore_all_attr_backups(int $post_id): void {
+// Returns how many restores were blocked because the save would strip markup.
+function seojuice_restore_all_attr_backups(int $post_id): int {
+    $blocked = 0;
     foreach (array_keys(seojuice_get_attr_backups($post_id)) as $cs_id) {
-        seojuice_restore_attr_backup($post_id, (int) $cs_id);
+        $o = null;
+        seojuice_restore_attr_backup($post_id, (int) $cs_id, $o);
+        if ($o === 'blocked') { $blocked++; }
     }
     delete_post_meta($post_id, '_seojuice_attr_backups');
+    return $blocked;
 }
 
 // Restore every recorded url_replace edit for a post: for each backup, locate the
@@ -326,19 +587,22 @@ function seojuice_restore_all_attr_backups(int $post_id): void {
 //
 // This function is intentionally self-contained (no call to seojuice_restore_url_backup in
 // seojuice.php) because uninstall.php loads ONLY this file, not seojuice.php.
-function seojuice_restore_all_url_backups(int $post_id): void {
+// Returns array('kept' => drift_kept count, 'blocked' => 1 when the save was skipped).
+function seojuice_restore_all_url_backups(int $post_id): array {
+    $counts = array('kept' => 0, 'blocked' => 0);
     $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
     if (!is_array($backups) || empty($backups)) {
-        return;
+        return $counts;
     }
 
     // Process all backups against one fresh fetch of the post body, writing once.
     $post = get_post($post_id);
     if (!$post) {
         delete_post_meta($post_id, '_seojuice_url_backups');
-        return;
+        return $counts;
     }
     $content = $post->post_content;
+    $original = $content;
     $dirty   = false;
 
     foreach ($backups as $cs_id => $b) {
@@ -365,6 +629,7 @@ function seojuice_restore_all_url_backups(int $post_id): void {
             if (!$root) { continue; }
             $xpath = new DOMXPath($dom);
             $nodes = $xpath->query('//*[@data-seojuice-cs="' . $cs_id . '"]', $root);
+            $drift = false;
             foreach (iterator_to_array($nodes) as $el) {
                 if (!($el instanceof DOMElement)) { continue; }
                 // Swap the attribute back only if it still holds the value we wrote
@@ -372,9 +637,12 @@ function seojuice_restore_all_url_backups(int $post_id): void {
                 // so the generic persisted-sweep below can't delete this element.
                 if ($new_url === '' || $el->getAttribute($attr) === $new_url) {
                     $el->setAttribute($attr, $old_url);
+                } else {
+                    $drift = true;
                 }
                 $el->removeAttribute('data-seojuice-cs');
             }
+            if ($drift) { $counts['kept']++; }
             $out = '';
             foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
             $content = preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out);
@@ -436,9 +704,14 @@ function seojuice_restore_all_url_backups(int $post_id): void {
     }
 
     if ($dirty) {
-        wp_update_post(array('ID' => $post_id, 'post_content' => $content));
+        if (seojuice_save_would_strip_content((string) $original)) {
+            $counts['blocked'] = 1;
+        } else {
+            seojuice_update_post(array('ID' => $post_id, 'post_content' => $content));
+        }
     }
     delete_post_meta($post_id, '_seojuice_url_backups');
+    return $counts;
 }
 
 function seojuice_restore_post_from_history(int $post_id): array {
@@ -456,7 +729,7 @@ function seojuice_restore_post_from_history(int $post_id): array {
                 $skipped[] = $key;
                 continue;
             }
-            if (!empty($rec['present'])) { update_post_meta($post_id, $key, $rec['value']); }
+            if (!empty($rec['present'])) { seojuice_update_post_meta($post_id, $key, $rec['value']); }
             else { delete_post_meta($post_id, $key); }
         }
         $wf = (isset($entry['wrote_fields']) && is_array($entry['wrote_fields'])) ? $entry['wrote_fields'] : null;
@@ -467,7 +740,7 @@ function seojuice_restore_post_from_history(int $post_id): array {
                     $cur = ($post && $field === 'post_title') ? (string) $post->post_title : '';
                     if ($cur !== (string) $wf[$field]) { $skipped[] = $field; continue; }
                 }
-                wp_update_post(array('ID' => $post_id, $field => $rec['value']));
+                seojuice_update_post(array('ID' => $post_id, $field => $rec['value']));
             }
         }
     }
@@ -509,7 +782,36 @@ function seojuice_collect_footprint(): array {
     return array('options' => $options_present, 'posts' => $out, 'post_count' => count($out));
 }
 
-function seojuice_clean_post_footprint(int $post_id): void {
+// True when SEOJuice recorded any edit that lives in post_content.
+function seojuice_post_has_content_edits(int $post_id): bool {
+    if (!empty(seojuice_get_persisted_ids($post_id))
+        || !empty(seojuice_get_alt_backups($post_id))
+        || !empty(seojuice_get_attr_backups($post_id))) {
+        return true;
+    }
+    $url = get_post_meta($post_id, '_seojuice_url_backups', true);
+    if (is_array($url) && !empty($url)) { return true; }
+    foreach (seojuice_get_history($post_id) as $entry) {
+        if (($entry['type'] ?? '') === 'content_diff') { return true; }
+    }
+    return false;
+}
+
+// Returns how many content edits stayed because the customer changed them
+// (outcome marker_stripped or drift_kept). $blocked is set true when a content
+// save was skipped because it would strip markup.
+function seojuice_clean_post_footprint(int $post_id, ?bool &$blocked = null): int {
+    $kept = 0;
+    $blocked = false;
+    // A post whose body kses would damage keeps every SEOJuice meta, so a later
+    // revert (for example after the customer removes the embed) still works.
+    if (seojuice_post_has_content_edits($post_id)) {
+        $guard_post = get_post($post_id);
+        if ($guard_post && seojuice_save_would_strip_content((string) $guard_post->post_content)) {
+            $blocked = true;
+            return 0;
+        }
+    }
     // 0.5 revert surgical content_diff edits BEFORE the version log is deleted in step 1.
     //     Iterate newest->oldest so stacked patches on the same region unwind cleanly.
     $history = seojuice_get_history($post_id);
@@ -521,42 +823,72 @@ function seojuice_clean_post_footprint(int $post_id): void {
             $entry = $history[$i];
             if (($entry['type'] ?? '') !== 'content_diff') { continue; }
             $res = seojuice_revert_content_diff($content, $entry, (int) ($entry['cs'] ?? 0), $entry['wrote_text'] ?? null);
-            if ($res['reverted']) { $content = $res['content']; $changed = true; }
+            if ($res['content'] !== $content) { $content = $res['content']; $changed = true; }
+            if (in_array($res['outcome'] ?? '', array('marker_stripped', 'drift_kept'), true)) { $kept++; }
         }
-        if ($changed) { wp_update_post(array('ID' => $post_id, 'post_content' => $content)); }
+        if ($changed && seojuice_save_would_strip_content((string) $post->post_content)) {
+            $blocked = true;
+        } elseif ($changed) {
+            seojuice_update_post(array('ID' => $post_id, 'post_content' => $content));
+        }
     }
     // 1. restore shared SEO metas via reverse-replay of the version log (also deletes _seojuice_history)
     seojuice_restore_post_from_history($post_id);
     // 2. restore url_replace edits (swap attr back, strip data-seojuice-cs marker) BEFORE
-    //    the generic persisted-element sweep, so the marker is gone and the element is not
-    //    deleted by seojuice_remove_persisted_from_content (which deletes non-<a> elements).
-    seojuice_restore_all_url_backups($post_id);
+    //    the generic persisted-element sweep, so the marker is gone before it runs.
+    $url_counts = seojuice_restore_all_url_backups($post_id);
+    $kept += $url_counts['kept'];
+    if ($url_counts['blocked'] > 0) { $blocked = true; }
     // 2b. surgically revert remaining persisted content edits, then save if changed
+    //     Only a content_diff insert with stored wrote_text can be deleted (and only if its
+    //     text is unchanged); everything else loses just its marker.
+    $proof = array();
+    foreach ($history as $h_entry) {
+        if (($h_entry['type'] ?? '') === 'content_diff'
+            && in_array(($h_entry['op'] ?? ''), array('insert_before', 'insert_after'), true)
+            && isset($h_entry['wrote_text'])) {
+            $proof[(int) ($h_entry['cs'] ?? 0)] = (string) $h_entry['wrote_text'];
+        }
+    }
     $persisted = seojuice_get_persisted_ids($post_id);
     if (!empty($persisted)) {
         $post = get_post($post_id);
         if ($post) {
             $content = $post->post_content;
-            foreach ($persisted as $cs) { $content = seojuice_remove_persisted_from_content($content, (int) $cs); }
-            if ($content !== $post->post_content) {
-                wp_update_post(array('ID' => $post_id, 'post_content' => $content));
+            foreach ($persisted as $cs) {
+                $content = seojuice_remove_persisted_from_content($content, (int) $cs, $proof[(int) $cs] ?? null, $cs_outcome);
+                if ($cs_outcome === 'marker_stripped' || $cs_outcome === 'drift_kept') { $kept++; }
+            }
+            if ($content !== $post->post_content && seojuice_save_would_strip_content((string) $post->post_content)) {
+                $blocked = true;
+            } elseif ($content !== $post->post_content) {
+                seojuice_update_post(array('ID' => $post_id, 'post_content' => $content));
             }
         }
     }
     // 3. restore any attachment alt text (lives off-post) then drop the backup map
-    seojuice_restore_all_alt_backups($post_id);
+    $alt_counts = seojuice_restore_all_alt_backups($post_id);
+    $kept += $alt_counts['kept'];
+    if ($alt_counts['blocked'] > 0) { $blocked = true; }
     // 3b. restore any body-attribute edits (tracked off the version log) then drop the map
-    seojuice_restore_all_attr_backups($post_id);
+    if (seojuice_restore_all_attr_backups($post_id) > 0) { $blocked = true; }
     // 4. delete owned metas (created posts are KEPT — only ownership meta removed)
     foreach (array('_seojuice_published','_seojuice_suggestion_id','_seojuice_published_date',
         '_seojuice_keywords','_seojuice_website_id','_seojuice_persisted','_seojuice_backups','_seojuice_backup','_seojuice_alt_backups','_seojuice_attr_backups','_seojuice_url_backups') as $k) {
         delete_post_meta($post_id, $k);
     }
+    return $kept;
 }
 
 function seojuice_remove_all_footprint(array $opts = array()): array {
     $fp = seojuice_collect_footprint();
-    foreach ($fp['posts'] as $p) { seojuice_clean_post_footprint((int) $p['id']); }
+    $kept = 0;
+    $blocked = 0;
+    foreach ($fp['posts'] as $p) {
+        $post_blocked = false;
+        $kept += seojuice_clean_post_footprint((int) $p['id'], $post_blocked);
+        if ($post_blocked) { $blocked++; }
+    }
 
     foreach (array('seojuice_api_key','seojuice_connected','seojuice_connected_date',
         'seojuice_default_category','seojuice_js_source','seojuice_mode','seojuice_version','seojuice_footer_backlink') as $o) {
@@ -565,19 +897,27 @@ function seojuice_remove_all_footprint(array $opts = array()): array {
     global $wpdb;
     $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_seojuice_%' OR option_name LIKE '_transient_timeout_seojuice_%'");
 
-    return array('posts_cleaned' => count($fp['posts']), 'options_deleted' => count($fp['options']));
+    return array('posts_cleaned' => count($fp['posts']), 'options_deleted' => count($fp['options']), 'kept' => $kept, 'blocked' => $blocked);
 }
 
 function seojuice_revert_content_diff(string $content, array $entry, int $cs_id, ?string $wrote_html = null): array {
     $marker = 'data-seojuice-cs="' . $cs_id . '"';
     $op = isset($entry['op']) ? (string) $entry['op'] : 'replace';
     if ($op === 'insert_before' || $op === 'insert_after') {
-        if (strpos($content, $marker) === false) { return array('content'=>$content,'reverted'=>false,'skipped'=>true); }
-        return array('content'=>seojuice_remove_persisted_from_content($content, $cs_id), 'reverted'=>true, 'skipped'=>false);
+        if (strpos($content, $marker) === false) { return array('content'=>$content,'reverted'=>false,'skipped'=>true,'outcome'=>'absent'); }
+        $new = seojuice_remove_persisted_from_content($content, $cs_id, $wrote_html, $outcome);
+        if ($outcome === 'marker_stripped' || $outcome === 'absent') {
+            return array('content'=>$new,'reverted'=>false,'skipped'=>true,'outcome'=>$outcome);
+        }
+        return array('content'=>$new, 'reverted'=>true, 'skipped'=>false, 'outcome'=>$outcome);
     }
-    if ($op === 'delete') { return seojuice_reinsert_deleted($content, $cs_id, $entry); }
+    if ($op === 'delete') {
+        $res = seojuice_reinsert_deleted($content, $cs_id, $entry);
+        $res['outcome'] = $res['reverted'] ? 'restored' : 'absent';
+        return $res;
+    }
     // replace/rewrite
-    if (strpos($content, $marker) === false) { return array('content'=>$content,'reverted'=>false,'skipped'=>true); }
+    if (strpos($content, $marker) === false) { return array('content'=>$content,'reverted'=>false,'skipped'=>true,'outcome'=>'absent'); }
     $dom = new DOMDocument();
     $prev = libxml_use_internal_errors(true);
     $dom->loadHTML('<?xml encoding="UTF-8" ?><div id="seojuice-rm-root">' . $content . '</div>', LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
@@ -585,10 +925,14 @@ function seojuice_revert_content_diff(string $content, array $entry, int $cs_id,
     $root = $dom->getElementById('seojuice-rm-root');
     $xpath = new DOMXPath($dom);
     $nodes = $xpath->query('//*[@data-seojuice-cs="' . $cs_id . '"]', $root);
-    if (!$nodes || $nodes->length === 0) { return array('content'=>$content,'reverted'=>false,'skipped'=>true); }
+    if (!$nodes || $nodes->length === 0) { return array('content'=>$content,'reverted'=>false,'skipped'=>true,'outcome'=>'absent'); }
     $target = $nodes->item(0);
     if ($wrote_html !== null && trim($target->textContent) !== trim($wrote_html)) {
-        return array('content'=>$content,'reverted'=>false,'skipped'=>true);
+        // Client edited it: keep their element, drop only our marker (mirrors R2).
+        $target->removeAttribute('data-seojuice-cs');
+        $out = '';
+        foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
+        return array('content'=>preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out),'reverted'=>false,'skipped'=>true,'outcome'=>'drift_kept');
     }
     while ($target->firstChild) { $target->removeChild($target->firstChild); }
     $before = isset($entry['before_html']) ? (string) $entry['before_html'] : '';
@@ -603,7 +947,7 @@ function seojuice_revert_content_diff(string $content, array $entry, int $cs_id,
     $target->removeAttribute('data-seojuice-cs');
     $out = '';
     foreach ($root->childNodes as $c) { $out .= $dom->saveHTML($c); }
-    return array('content'=>preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out), 'reverted'=>true, 'skipped'=>false);
+    return array('content'=>preg_replace('/^<\?xml[^>]*\?>\s*/', '', $out), 'reverted'=>true, 'skipped'=>false, 'outcome'=>'restored');
 }
 
 function seojuice_reinsert_deleted(string $content, int $cs_id, array $entry): array {

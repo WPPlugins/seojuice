@@ -1,8 +1,8 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.7.6
-Requires at least: 6.1
+Stable tag: 2.7.7
+Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
 License: GPLv2
@@ -137,6 +137,15 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.7.7 =
+* Fixed: removing or reverting SEOJuice edits no longer deletes content you changed. An edit you modified is kept, and only SEOJuice's marker is removed.
+* Fixed: image alt text is now saved into the post itself, so it survives and shows in your editor. Reverting restores the original.
+* Fixed: backslashes and special characters are no longer corrupted when SEOJuice edits an existing post's title, content or saved backups.
+* Improved: replaying a change that was already applied is now reported as already applied, and each change reports why it was skipped.
+* Fixed: a meta description change that carries no description is now skipped instead of being reported as applied.
+* Fixed: SEOJuice no longer saves a post when WordPress would strip embeds or scripts from it while saving. Those changes are served through the SEOJuice snippet instead, and the dashboard says why.
+* Requires WordPress 6.2 or newer.
 
 = 2.7.6 =
 * Page-view tracking now reports the utm_source tag that AI assistants such as Gemini and ChatGPT add to links, so those visits count as AI traffic in SEOJuice.

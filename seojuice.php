@@ -3,10 +3,10 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.7.6
+Version: 2.7.7
 Author URI: https://seojuice.io
 License: GPLv2
-Requires at least: 6.1
+Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
 */
@@ -43,7 +43,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.7.6';
+const SEOJUICE_PLUGIN_VERSION = '2.7.7';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -1733,6 +1733,13 @@ add_filter('wp_kses_allowed_html', function ($tags, $context) {
         }
         $tags[$t]['data-seojuice-cs'] = true;
     }
+    // Responsive-image and loading attributes that core's post allowlist lacks.
+    // Imported and classic posts store them; without these the content save guard
+    // would block alt fixes on those posts.
+    $tags['img']['srcset']        = true;
+    $tags['img']['sizes']         = true;
+    $tags['img']['decoding']      = true;
+    $tags['img']['fetchpriority'] = true;
     return $tags;
 }, 10, 2);
 
@@ -1782,12 +1789,23 @@ function seojuice_rest_permission_check($request) {
     return true;
 }
 
+// Advertised because the inline alt op (seojuice_apply_inline_alt) exists; an old plugin must not claim it.
+const SEOJUICE_CAP_ALT_INLINE = true;
+
+function seojuice_capabilities() {
+    $caps = array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear', 'apply_reasons', 'content_save_guard');
+    if (SEOJUICE_CAP_ALT_INLINE) {
+        $caps[] = 'alt_inline';
+    }
+    return $caps;
+}
+
 function seojuice_rest_status($request) {
     try {
         return new WP_REST_Response(array(
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
-            'capabilities' => array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear'),
+            'capabilities' => seojuice_capabilities(),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -1960,11 +1978,11 @@ function seojuice_rest_publish_post($request) {
             ), 500);
         }
         
-        update_post_meta($post_id, '_seojuice_published', true);
-        update_post_meta($post_id, '_seojuice_suggestion_id', $suggestion_id);
-        update_post_meta($post_id, '_seojuice_published_date', current_time('mysql'));
-        update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($keywords));
-        update_post_meta($post_id, '_seojuice_website_id', $website_id);
+        seojuice_update_post_meta($post_id, '_seojuice_published', true);
+        seojuice_update_post_meta($post_id, '_seojuice_suggestion_id', $suggestion_id);
+        seojuice_update_post_meta($post_id, '_seojuice_published_date', current_time('mysql'));
+        seojuice_update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($keywords));
+        seojuice_update_post_meta($post_id, '_seojuice_website_id', $website_id);
 
         // Cache the idempotency key → post_id mapping (24h) so retries
         // arriving with the same key short-circuit at layer 1 above.
@@ -1977,10 +1995,10 @@ function seojuice_rest_publish_post($request) {
         }
         
         if (!empty($meta_description)) {
-            update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta_description);
-            update_post_meta($post_id, '_aioseop_description', $meta_description);
-            update_post_meta($post_id, 'rank_math_description', $meta_description);
-            update_post_meta($post_id, '_seopress_titles_desc', $meta_description);
+            seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta_description);
+            seojuice_update_post_meta($post_id, '_aioseop_description', $meta_description);
+            seojuice_update_post_meta($post_id, 'rank_math_description', $meta_description);
+            seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta_description);
         }
         
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operational audit logging
@@ -2276,7 +2294,7 @@ function seojuice_backup_post(WP_Post $post) {
         'keywords' => json_decode(get_post_meta($post_id, '_seojuice_keywords', true) ?: '[]', true),
         'backed_up_at' => gmdate('c'),
     );
-    update_post_meta($post_id, '_seojuice_backup', wp_json_encode($backup));
+    seojuice_update_post_meta($post_id, '_seojuice_backup', wp_json_encode($backup));
 }
 
 function seojuice_rest_update_post($request) {
@@ -2313,7 +2331,7 @@ function seojuice_rest_update_post($request) {
         }
 
         if ($has_update) {
-            $result = wp_update_post($post_data, true);
+            $result = seojuice_update_post($post_data, true);
             if (is_wp_error($result)) {
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
                 error_log('SEOJuice: Failed to update post ' . $post_id . ' - ' . $result->get_error_message());
@@ -2326,14 +2344,14 @@ function seojuice_rest_update_post($request) {
 
         if (isset($params['meta_description'])) {
             $meta = sanitize_text_field($params['meta_description']);
-            update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
-            update_post_meta($post_id, '_aioseop_description', $meta);
-            update_post_meta($post_id, 'rank_math_description', $meta);
-            update_post_meta($post_id, '_seopress_titles_desc', $meta);
+            seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
+            seojuice_update_post_meta($post_id, '_aioseop_description', $meta);
+            seojuice_update_post_meta($post_id, 'rank_math_description', $meta);
+            seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta);
         }
 
         if (isset($params['keywords']) && is_array($params['keywords'])) {
-            update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($params['keywords']));
+            seojuice_update_post_meta($post_id, '_seojuice_keywords', wp_json_encode($params['keywords']));
         }
 
         return new WP_REST_Response(array(
@@ -2752,6 +2770,7 @@ function seojuice_apply_content_diff(string $content, int $cs_id, array $payload
             $node->removeAttribute('data-seojuice-diff-id');
             $node->setAttribute('data-seojuice-cs', (string) $cs_id);
         }
+        $before['wrote_text'] = $node->textContent;
         if ($op === 'insert_before') { $target->parentNode->insertBefore($node, $target); }
         else { $target->parentNode->insertBefore($node, $target->nextSibling); }
     } elseif ($op === 'delete') {
@@ -2828,7 +2847,7 @@ function seojuice_store_attr_backup(int $post_id, int $cs_id, array $backup): vo
     $backups = get_post_meta($post_id, '_seojuice_attr_backups', true);
     $backups = is_array($backups) ? $backups : array();
     $backups[(string) $cs_id] = $backup;
-    update_post_meta($post_id, '_seojuice_attr_backups', $backups);
+    seojuice_update_post_meta($post_id, '_seojuice_attr_backups', $backups);
 }
 
 // Apply a url_replace change: swap (or remove) an HTML attribute on every matching
@@ -2929,14 +2948,15 @@ function seojuice_store_url_backup(int $post_id, int $cs_id, array $backup): voi
     $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
     $backups = is_array($backups) ? $backups : array();
     $backups[(string) $cs_id] = $backup;
-    update_post_meta($post_id, '_seojuice_url_backups', $backups);
+    seojuice_update_post_meta($post_id, '_seojuice_url_backups', $backups);
 }
 
 // Revert a single url_replace changeset:
 //   action='replace': find element by data-seojuice-cs, restore old attribute, remove marker.
 //   action='unlink':  find the <!-- seojuice-cs=N deleted --> comment, reinsert before_html.
 // Returns true if a backup existed and was processed.
-function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
+function seojuice_restore_url_backup(int $post_id, int $cs_id, ?string &$outcome = null): bool {
+    $outcome = null;
     $backups = get_post_meta($post_id, '_seojuice_url_backups', true);
     $backups = is_array($backups) ? $backups : array();
     $key = (string) $cs_id;
@@ -2970,7 +2990,13 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
                 foreach (iterator_to_array($nodes) as $el) {
                     if (!($el instanceof DOMElement)) { continue; }
                     // Drift check: if the attribute no longer holds the value we wrote, skip.
-                    if ($new_url !== '' && $el->getAttribute($attr) !== $new_url) { continue; }
+                    // The client's value stays; only our marker is removed so the sweep finds nothing.
+                    if ($new_url !== '' && $el->getAttribute($attr) !== $new_url) {
+                        $el->removeAttribute('data-seojuice-cs');
+                        $outcome = 'drift_kept';
+                        continue;
+                    }
+                    if ($outcome === null) { $outcome = 'restored'; }
                     $el->setAttribute($attr, $old_url);
                     $el->removeAttribute('data-seojuice-cs');
                 }
@@ -3009,6 +3035,7 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
                     ? iterator_to_array($comments, false)
                     : array();
                 $pairs = min(count($comment_nodes), count($htmls));
+                if ($pairs > 0) { $outcome = 'restored'; }
                 for ($i = 0; $i < $pairs; $i++) {
                     $marker_node = $comment_nodes[$i];
                     $tmp = new DOMDocument();
@@ -3036,14 +3063,18 @@ function seojuice_restore_url_backup(int $post_id, int $cs_id): bool {
     }
 
     if ($new_content !== $content) {
-        wp_update_post(array('ID' => $post_id, 'post_content' => $new_content));
+        if (seojuice_save_would_strip_content((string) $content)) {
+            $outcome = 'blocked';
+            return false;
+        }
+        seojuice_update_post(array('ID' => $post_id, 'post_content' => $new_content));
     }
 
     unset($backups[$key]);
     if (empty($backups)) {
         delete_post_meta($post_id, '_seojuice_url_backups');
     } else {
-        update_post_meta($post_id, '_seojuice_url_backups', $backups);
+        seojuice_update_post_meta($post_id, '_seojuice_url_backups', $backups);
     }
     seojuice_drop_persisted($post_id, $cs_id);
     return true;
@@ -3064,7 +3095,7 @@ function seojuice_store_backup(int $post_id, int $cs_id, array $before): void {
         $map = array();
     }
     $map[(string) $cs_id] = $before;
-    update_post_meta($post_id, '_seojuice_backups', wp_json_encode($map));
+    seojuice_update_post_meta($post_id, '_seojuice_backups', wp_json_encode($map));
 }
 
 function seojuice_get_backup(int $post_id, int $cs_id) {
@@ -3181,6 +3212,123 @@ function seojuice_split_linkable_segments(string $content): array {
     return $segments;
 }
 
+// Normalise an image URL for alt matching: drop scheme and query/fragment, map a
+// Jetpack `i{0-3}.wp.com/{host}/` URL to `{host}/`, strip the `-{W}x{H}` and
+// `-scaled` suffix before the extension.
+function seojuice_alt_url_key(string $url): string {
+    $u = trim($url);
+    $u = preg_replace('~^[a-z][a-z0-9+.\-]*:~i', '', $u);
+    $u = preg_replace('~^//~', '', $u);
+    $u = preg_replace('~[?#].*$~', '', $u);
+    $u = preg_replace('~^i[0-3]\.wp\.com/~i', '', $u);
+    $u = preg_replace('~(-scaled)?(-\d+x\d+)?(\.[A-Za-z0-9]+)$~', '$3', $u);
+    return $u;
+}
+
+// Fill empty/short (<5 chars after trim) alt on every <img> in $content whose
+// URL matches $image_url. Tag-level edit only: bytes outside the edited tags are
+// untouched. Returns content, backup items, filled and matched counts.
+function seojuice_fill_inline_alt(string $content, string $image_url, string $alt): array {
+    $out = array('content' => $content, 'items' => array(), 'filled' => 0, 'matched' => 0);
+    $key = seojuice_alt_url_key($image_url);
+    if ($key === '' || $alt === '' || !class_exists('WP_HTML_Tag_Processor')) {
+        return $out;
+    }
+    $tp = new WP_HTML_Tag_Processor($content);
+    $seen = array(); // raw match string => copies seen so far
+    while ($tp->next_tag('img')) {
+        $matched = null;
+        foreach (seojuice_img_url_pairs($tp) as $pair) {
+            if (seojuice_alt_url_key($pair[1]) === $key) { $matched = $pair; break; }
+        }
+        if ($matched === null) { continue; }
+        $out['matched']++;
+        $match_str = $matched[0] . ':' . $matched[1];
+        $idx = $seen[$match_str] ?? 0;
+        $seen[$match_str] = $idx + 1;
+        list($present, $cur) = seojuice_img_alt_state($tp);
+        if ($present && mb_strlen(trim($cur)) >= 5) { continue; }
+        $out['items'][] = array(
+            'match'         => $match_str,
+            'index'         => $idx,
+            'prior_present' => $present,
+            'prior_value'   => $cur,
+            'wrote_value'   => $alt,
+        );
+        $tp->set_attribute('alt', $alt);
+        $out['filled']++;
+    }
+    if ($out['filled'] > 0) {
+        $out['content'] = $tp->get_updated_html();
+    }
+    return $out;
+}
+
+// Resolve the attachment for the same image, for the secondary attachment-meta
+// write. Exact match first; otherwise accept a candidate only when the URL's
+// basename equals the attached file, original_image or a size file.
+function seojuice_resolve_alt_attachment(string $url): int {
+    $id = (int) attachment_url_to_postid($url);
+    if ($id) { return $id; }
+    $clean = preg_replace('~[?#].*$~', '', $url);
+    $base  = basename($clean);
+    $orig  = preg_replace('~(-scaled)?(-\d+x\d+)?(\.[A-Za-z0-9]+)$~', '$3', $clean);
+    $dot   = strrpos($orig, '.');
+    $cands = array($orig);
+    if ($dot !== false) {
+        $cands[] = substr($orig, 0, $dot) . '-scaled' . substr($orig, $dot);
+    }
+    foreach ($cands as $cand) {
+        $cid = (int) attachment_url_to_postid($cand);
+        if (!$cid) { continue; }
+        $files = array();
+        $af = get_post_meta($cid, '_wp_attached_file', true);
+        if (is_string($af) && $af !== '') { $files[] = basename($af); }
+        $meta = function_exists('wp_get_attachment_metadata') ? wp_get_attachment_metadata($cid) : false;
+        if (is_array($meta)) {
+            if (!empty($meta['original_image'])) { $files[] = basename((string) $meta['original_image']); }
+            if (!empty($meta['sizes']) && is_array($meta['sizes'])) {
+                foreach ($meta['sizes'] as $sz) {
+                    if (is_array($sz) && !empty($sz['file'])) { $files[] = basename((string) $sz['file']); }
+                }
+            }
+        }
+        if (in_array($base, $files, true)) { return $cid; }
+    }
+    return 0;
+}
+
+// Alt-text op, in memory only. Returns array(result, content, items). Nothing is
+// written to the database here: the caller saves $content first and only then
+// calls seojuice_commit_inline_alt(), so a failed save leaves no backup and no
+// attachment change.
+function seojuice_apply_inline_alt(string $content, string $url, string $alt): array {
+    $fill = seojuice_fill_inline_alt($content, $url, $alt);
+    if ($fill['filled'] < 1) {
+        return array('result' => $fill['matched'] > 0 ? 'already_has_alt' : 'image_not_in_post',
+                     'content' => $content, 'items' => array());
+    }
+    return array('result' => 'applied', 'content' => $fill['content'], 'items' => $fill['items']);
+}
+
+// Persist the inline backup entry and, as the secondary step, write attachment
+// meta (only when the attachment resolves and its own alt is empty/short).
+function seojuice_commit_inline_alt(int $post_id, int $cs_id, string $url, string $alt, array $items): void {
+    $entry = array('kind' => 'inline', 'items' => $items);
+    $att_id = seojuice_resolve_alt_attachment($url);
+    if ($att_id) {
+        $prior = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
+        if (mb_strlen(trim($prior)) < 5) {
+            $entry['attachment'] = array('att_id' => $att_id, 'prior_alt' => $prior, 'wrote_alt' => $alt);
+            seojuice_update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
+        }
+    }
+    $backups = get_post_meta($post_id, '_seojuice_alt_backups', true);
+    $backups = is_array($backups) ? $backups : array();
+    $backups[(string) $cs_id] = $entry;
+    seojuice_update_post_meta($post_id, '_seojuice_alt_backups', $backups);
+}
+
 function seojuice_rest_apply_changes($request) {
     $post_id = intval($request->get_param('id'));
     $request_website_id = seojuice_request_website_id($request);
@@ -3195,7 +3343,7 @@ function seojuice_rest_apply_changes($request) {
     // it (tenant isolation on shared/multisite installs). Only sets it once.
     if ($request_website_id > 0
         && intval(get_post_meta($post_id, '_seojuice_website_id', true)) <= 0) {
-        update_post_meta($post_id, '_seojuice_website_id', $request_website_id);
+        seojuice_update_post_meta($post_id, '_seojuice_website_id', $request_website_id);
     }
 
     $params = $request->get_json_params();
@@ -3203,9 +3351,15 @@ function seojuice_rest_apply_changes($request) {
         ? $params['changes'] : array();
 
     $results      = array();
+    $reasons      = array();
     $persisted_ids = array();
+    $alt_commits   = array();
     $content       = $owned->post_content;
     $content_dirty = false;
+    // Judged once, on the body as the client left it: kses runs on every post_content
+    // save (no current user), so a body it would strip is never saved by SEOJuice.
+    $save_unsafe = null;
+    $content_types = array('internal_link', 'alt_text', 'attribute_set', 'url_replace', 'content_diff');
 
     // Fetch current registry once so the idempotency guard is O(1) per change.
     $already_persisted = seojuice_get_persisted_ids($post_id);
@@ -3218,32 +3372,56 @@ function seojuice_rest_apply_changes($request) {
 
         if (!$cs_id || $type === '') {
             $results[(string) $cs_id] = 'skipped';
+            $reasons[(string) $cs_id] = 'invalid_payload';
             continue;
         }
 
         // Idempotency guard: skip a change that is already in the persisted registry.
         if (in_array($cs_id, $already_persisted, true)) {
-            $results[(string) $cs_id] = 'skipped';
+            $results[(string) $cs_id] = 'already_applied';
+            $reasons[(string) $cs_id] = 'already_applied';
             continue;
+        }
+
+        if (in_array($type, $content_types, true)) {
+            if ($save_unsafe === null) {
+                $save_unsafe = seojuice_save_would_strip_content((string) $owned->post_content);
+            }
+            if ($save_unsafe) {
+                $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'content_unsafe_to_save';
+                continue;
+            }
         }
 
         if ($type === 'meta') {
             $sj_before = seojuice_capture_meta_before($post_id);
+            $wrote_meta = false;
             if (isset($payload['meta_description'])) {
                 $meta = sanitize_text_field($payload['meta_description']);
-                update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
-                update_post_meta($post_id, '_aioseop_description', $meta);
-                update_post_meta($post_id, 'rank_math_description', $meta);
-                update_post_meta($post_id, '_seopress_titles_desc', $meta);
+                seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
+                seojuice_update_post_meta($post_id, '_aioseop_description', $meta);
+                seojuice_update_post_meta($post_id, 'rank_math_description', $meta);
+                seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta);
                 seojuice_record_meta_version($post_id, intval($cs_id), $sj_before, $meta, array(
                     '_yoast_wpseo_metadesc' => $meta,
                     '_aioseop_description'  => $meta,
                     'rank_math_description' => $meta,
                     '_seopress_titles_desc' => $meta,
                 ));
+                $wrote_meta = true;
             }
-            $results[(string) $cs_id] = 'applied';
-            $persisted_ids[]           = $cs_id;
+            // Gate on an actual write, like the `og` branch below. Reporting
+            // 'applied' for a payload that carried nothing also stamped a
+            // _seojuice_persisted id, which made the spine's read-back and
+            // verified_value claims describe a write that never happened.
+            if ($wrote_meta) {
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[]           = $cs_id;
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'invalid_payload';
+            }
         } elseif ($type === 'internal_link') {
             $new = seojuice_insert_tagged_link(
                 $content,
@@ -3259,6 +3437,7 @@ function seojuice_rest_apply_changes($request) {
                 $persisted_ids[]           = $cs_id;
             } else {
                 $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'unlocatable';
             }
         } elseif ($type === 'register') {
             $results[(string) $cs_id] = 'applied';
@@ -3268,11 +3447,12 @@ function seojuice_rest_apply_changes($request) {
             $new = isset($payload['title']) ? sanitize_text_field($payload['title']) : '';
             if ($post && $new !== '') {
                 seojuice_record_field_version($post_id, intval($cs_id), 'post_title', $post->post_title, $new);
-                wp_update_post(array('ID' => $post_id, 'post_title' => $new));
+                seojuice_update_post(array('ID' => $post_id, 'post_title' => $new));
                 $results[(string) $cs_id] = 'applied';
                 $persisted_ids[] = $cs_id;
             } else {
                 $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'invalid_payload';
             }
         } elseif ($type === 'og') {
             $map = array(
@@ -3287,7 +3467,7 @@ function seojuice_rest_apply_changes($request) {
                 foreach ($keys as $k) {
                     $before[$k] = array('present' => metadata_exists('post', $post_id, $k),
                                         'value' => (string) get_post_meta($post_id, $k, true));
-                    update_post_meta($post_id, $k, $val);
+                    seojuice_update_post_meta($post_id, $k, $val);
                     $wrote_map[$k] = $val;
                 }
                 $wrote_flag = true;
@@ -3295,20 +3475,28 @@ function seojuice_rest_apply_changes($request) {
             if ($wrote_flag) {
                 seojuice_record_meta_version($post_id, intval($cs_id), $before, '', $wrote_map);
                 $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
-            } else { $results[(string) $cs_id] = 'skipped'; }
+            } else {
+                $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'invalid_payload';
+            }
         } elseif ($type === 'alt_text') {
             $url = isset($payload['image_url']) ? esc_url_raw($payload['image_url']) : '';
             $alt = isset($payload['alt']) ? sanitize_text_field($payload['alt']) : '';
-            $att_id = $url ? attachment_url_to_postid($url) : 0;
-            if ($att_id && $alt !== '') {
-                $prior = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
-                $backups = get_post_meta($post_id, '_seojuice_alt_backups', true);
-                $backups = is_array($backups) ? $backups : array();
-                $backups[(string) $cs_id] = array('att_id' => $att_id, 'prior_alt' => $prior, 'wrote_alt' => $alt);
-                update_post_meta($post_id, '_seojuice_alt_backups', $backups);
-                update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
-                $results[(string) $cs_id] = 'applied'; $persisted_ids[] = $cs_id;
-            } else { $results[(string) $cs_id] = 'skipped'; }
+            if ($url === '' || $alt === '') {
+                $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'invalid_payload';
+            } else {
+                $res = seojuice_apply_inline_alt($content, $url, $alt);
+                $results[(string) $cs_id] = $res['result'];
+                if ($res['result'] === 'applied') {
+                    $content       = $res['content'];
+                    $content_dirty = true;
+                    $persisted_ids[] = $cs_id;
+                    $alt_commits[]   = array($cs_id, $url, $alt, $res['items']);
+                } else {
+                    $reasons[(string) $cs_id] = $res['result'];
+                }
+            }
         } elseif ($type === 'attribute_set') {
             $res = seojuice_apply_attribute_set($content, $cs_id, $payload);
             if ($res['applied']) {
@@ -3319,6 +3507,7 @@ function seojuice_rest_apply_changes($request) {
                 $persisted_ids[] = $cs_id;
             } else {
                 $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'unlocatable';
             }
         } elseif ($type === 'url_replace') {
             $res = seojuice_apply_url_replace($content, $cs_id, $payload);
@@ -3331,6 +3520,7 @@ function seojuice_rest_apply_changes($request) {
             } else {
                 // 0 elements matched — URL is not in post_content (theme/builder asset).
                 $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'unlocatable';
             }
         } elseif ($type === 'content_diff') {
             $res = seojuice_apply_content_diff($content, $cs_id, $payload);
@@ -3342,20 +3532,25 @@ function seojuice_rest_apply_changes($request) {
                 $persisted_ids[] = $cs_id;
             } else {
                 $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'unlocatable';
             }
         } else {
             $results[(string) $cs_id] = 'skipped';
+            $reasons[(string) $cs_id] = 'invalid_payload';
         }
     }
 
     if ($content_dirty) {
-        $upd = wp_update_post(array('ID' => $post_id, 'post_content' => $content), true);
+        $upd = seojuice_update_post(array('ID' => $post_id, 'post_content' => $content), true);
         if (is_wp_error($upd)) {
             return new WP_REST_Response(array(
                 'success' => false,
                 'message' => 'Failed to update post',
             ), 500);
         }
+    }
+    foreach ($alt_commits as $ac) {
+        seojuice_commit_inline_alt($post_id, (int) $ac[0], $ac[1], $ac[2], $ac[3]);
     }
     if (!empty($persisted_ids)) {
         seojuice_mark_persisted($post_id, $persisted_ids);
@@ -3366,7 +3561,7 @@ function seojuice_rest_apply_changes($request) {
         seojuice_clear_url_cache($permalink);
     }
 
-    return new WP_REST_Response(array('success' => true, 'results' => $results), 200);
+    return new WP_REST_Response(array('success' => true, 'results' => $results, 'reasons' => $reasons), 200);
 }
 
 function seojuice_rest_revert_changes($request) {
@@ -3382,29 +3577,50 @@ function seojuice_rest_revert_changes($request) {
         ? array_map('intval', $params['changeset_ids']) : array();
 
     $reverted = array();
+    $outcomes = array();
 
     foreach ($ids as $cs_id) {
         // Restore metas + post fields + any content_diff body from the version log
         // (this saves the post itself when it touches the body).
+        $was_persisted = in_array($cs_id, seojuice_get_persisted_ids($post_id), true);
         $res = seojuice_revert_changeset($post_id, $cs_id);
         // Alt text lives on the attachment, not this post's version log — restore
         // it from the per-post `_seojuice_alt_backups` map (no-op if none).
-        seojuice_restore_alt_backup($post_id, $cs_id);
+        $alt_outcome = seojuice_restore_alt_backup($post_id, $cs_id);
         // attribute_set edits are tracked off the version log too (no DOM marker) —
         // restore the prior attribute from `_seojuice_attr_backups` (no-op if none).
-        seojuice_restore_attr_backup($post_id, $cs_id);
+        $attr_outcome = null;
+        $attr_restored = seojuice_restore_attr_backup($post_id, $cs_id, $attr_outcome);
         // url_replace edits store their own backup in `_seojuice_url_backups` because
         // the revert semantics differ from content_diff (attribute restore vs HTML reflow).
-        seojuice_restore_url_backup($post_id, $cs_id);
+        $url_outcome = null;
+        seojuice_restore_url_backup($post_id, $cs_id, $url_outcome);
+        $outcome = $url_outcome;
+        $blocked = (($res['outcome'] ?? null) === 'blocked') || $alt_outcome === 'blocked'
+            || $attr_outcome === 'blocked' || $url_outcome === 'blocked';
         // content_diff edits are already handled (drift-aware) by revert_changeset.
         // Only marker-only edits (internal_link) with no history entry need the
         // surgical strip — and it must run on FRESH body, not a stale snapshot.
         if (empty($res['content_diff'])) {
             $post    = get_post($post_id);
             $content = $post ? $post->post_content : '';
-            $new     = seojuice_remove_persisted_from_content($content, $cs_id);
-            if ($new !== $content) {
-                $upd = wp_update_post(array('ID' => $post_id, 'post_content' => $new), true);
+            $sweep   = 'absent';
+            $new     = seojuice_remove_persisted_from_content($content, $cs_id, null, $sweep);
+            if ($outcome === null) {
+                if ($sweep !== 'absent') {
+                    $outcome = $sweep;
+                } elseif ($alt_outcome === 'restored' || $attr_restored) {
+                    $outcome = 'restored';
+                } elseif ($alt_outcome === 'drift_kept') {
+                    $outcome = 'drift_kept';
+                } else {
+                    $outcome = 'absent';
+                }
+            }
+            if ($new !== $content && seojuice_save_would_strip_content((string) $content)) {
+                $blocked = true;
+            } elseif ($new !== $content) {
+                $upd = seojuice_update_post(array('ID' => $post_id, 'post_content' => $new), true);
                 if (is_wp_error($upd)) {
                     return new WP_REST_Response(array(
                         'success' => false,
@@ -3413,6 +3629,15 @@ function seojuice_rest_revert_changes($request) {
                 }
             }
         }
+        elseif ($outcome === null) {
+            $outcome = $res['outcome'] ?? 'absent';
+        }
+        if ($blocked) {
+            $outcome = 'blocked';
+            // Nothing was reverted: keep the change registered so a retry finds it.
+            if ($was_persisted) { seojuice_mark_persisted($post_id, array($cs_id)); }
+        }
+        $outcomes[(string) $cs_id] = $outcome;
         $reverted[] = $cs_id;
     }
 
@@ -3421,7 +3646,7 @@ function seojuice_rest_revert_changes($request) {
         seojuice_clear_url_cache($permalink);
     }
 
-    return new WP_REST_Response(array('success' => true, 'reverted' => $reverted), 200);
+    return new WP_REST_Response(array('success' => true, 'reverted' => $reverted, 'outcomes' => $outcomes), 200);
 }
 
 function seojuice_rest_footprint($request) {
@@ -3477,7 +3702,7 @@ function seojuice_rest_e2e_restore_api_key($request): WP_REST_Response {
         foreach ($post_ids as $pid) {
             $pid = intval($pid);
             if ($pid > 0) {
-                update_post_meta($pid, '_seojuice_published', '1');
+                seojuice_update_post_meta($pid, '_seojuice_published', '1');
             }
         }
     }
