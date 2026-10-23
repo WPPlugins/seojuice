@@ -152,7 +152,7 @@ if (typeof window.SEOJuice === 'undefined') {
 
           // Always attempt to record the page view first — tracking must not
           // depend on whether suggestions were available. trackPageView itself
-          // skips direct visits with no referrer.
+          // skips a view only when both referrer and user agent are empty.
           if (track_page_views !== false) {
             this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
           }
@@ -172,7 +172,7 @@ if (typeof window.SEOJuice === 'undefined') {
           this.updateH1(h1);
           this.processStructuredData(structured_data);
           const linksChanged = this.processLinks(suggestions, isAsian, insert_into_content_only, custom_link_class);
-          this.processImages(images);
+          this.processImages(images, base);
           this.processAccessibilityElements(accessibility);
           this.processAccessibilityFixes(data.accessibility_config);
           this.processBrokenLinkFixes(data.broken_link_fixes);
@@ -306,13 +306,13 @@ if (typeof window.SEOJuice === 'undefined') {
         },
         // We track anonymous statistics about the sources of the views.
         // We track only page views to understand where the anonymized users are coming from.
-        // We track only if the visit was made with a referrer and comes from AI Search or if it's a crawler e.g. Googlebot, Perplexity, ChatGPT, etc.
+        // We record every visit, including direct visits; the server classifies the source (AI search referrer, crawler e.g. Googlebot, Perplexity, ChatGPT, etc.).
         // We don't gather any information about the user — only the source and if it's a crawler.
         // No cookies are used.
         trackPageView(pageUrl, referrer, userAgent) {
           try {
       
-            // If the user has no referrer, we don't track the page view. We don't care about direct clicks.
+            // We skip the page view only when both referrer and user agent are empty. Direct visits are counted.
             if ((!referrer || referrer.length < 1) && (!userAgent || userAgent.length < 1)) {
               return;
             }
@@ -443,7 +443,7 @@ if (typeof window.SEOJuice === 'undefined') {
           }
         },
   
-        processImages(images) {
+        processImages(images, base) {
           if (!Array.isArray(images)) return;
   
           // Get all images once upfront
@@ -459,36 +459,57 @@ if (typeof window.SEOJuice === 'undefined') {
             }
             return url;
           };
-  
-          // Create a Map for O(1) lookups
-          const imageMap = new Map(
-            images.map(img => [normalizeUrl(img.url), img.alt_text])
-          );
-  
-          const checkUrl = (url) => {
-            const normalizedUrl = normalizeUrl(url);
-            return imageMap.has(normalizedUrl) ? imageMap.get(normalizedUrl) : null;
+
+          // Resolve against the payload base (page.url), not location.href, so
+          // the key equals the stored urljoin(page.url, raw) form.
+          const matchKey = (candidate, baseUrl) => {
+            if (!candidate) return null;
+            let resolved;
+            try {
+              resolved = new URL(candidate, baseUrl || document.baseURI);
+            } catch (e) {
+              try {
+                resolved = new URL(candidate, document.baseURI);
+              } catch (e2) {
+                return /^(data|blob):/i.test(candidate) ? null : normalizeUrl(candidate);
+              }
+            }
+            if (resolved.protocol === 'data:' || resolved.protocol === 'blob:') return null;
+            let path = resolved.pathname;
+            try {
+              path = decodeURI(path);
+            } catch (e) {}
+            return normalizeUrl(resolved.protocol + '//' + resolved.host + path);
+          };
+
+          const srcsetUrls = (value) =>
+            (value || '').split(',').map(s => s.trim().split(/\s+/)[0]).filter(Boolean);
+
+          const imageCandidates = (img) => {
+            const out = [];
+            ['src', 'data-src', 'data-lazy-src', 'data-lazy', 'data-original'].forEach(name => {
+              const v = img.getAttribute(name);
+              if (v) out.push(v);
+            });
+            ['srcset', 'data-srcset'].forEach(name => {
+              srcsetUrls(img.getAttribute(name)).forEach(u => out.push(u));
+            });
+            return out;
           };
   
-          imgElements.forEach(img => {
-
-            var url = img.getAttribute('src') || img.getAttribute('data-src') || '';
-            // Check src
-            const altFromSrc = checkUrl(url);
-            if (altFromSrc) {
-              img.alt = altFromSrc;
-              return;
-            }
+          // Create a Map for O(1) lookups
+          const imageMap = new Map();
+          images.forEach(img => {
+            const key = matchKey(img.url, base);
+            if (key !== null && img.alt_text) imageMap.set(key, img.alt_text);
+          });
   
-            // Check srcset if exists
-            if (img.getAttribute('srcset')) {
-              const srcsetUrls = img.srcset.split(',').map(s => s.trim().split(' ')[0]);
-              for (const url of srcsetUrls) {
-                const altFromSrcset = checkUrl(url);
-                if (altFromSrcset) {
-                  img.alt = altFromSrcset;
-                  break;
-                }
+          imgElements.forEach(img => {
+            for (const candidate of imageCandidates(img)) {
+              const key = matchKey(candidate, base);
+              if (key !== null && imageMap.has(key) && imageMap.get(key)) {
+                img.alt = imageMap.get(key);
+                return;
               }
             }
           });

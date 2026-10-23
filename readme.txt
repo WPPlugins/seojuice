@@ -1,20 +1,20 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.7.7
+Stable tag: 2.8.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
 License: GPLv2
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Increase your website visibility across Google, ChatGPT, Claude, Gemini, and Perplexity with automated SEO optimization. 14-day trial.
+Increase your website visibility across Google, ChatGPT, Claude, Gemini, and Perplexity with automated SEO optimization. 7-day trial.
 
 == Description ==
 
 SEOJuice helps you monitor and improve your website visibility across traditional search engines and AI platforms. Track your presence in ChatGPT, Claude, Gemini, and Perplexity while automating on-page SEO optimization.
 
-**Start with a 14-day trial.** One plan: $99 per website per month, everything included, prices include VAT. Cancel anytime.
+**Start with a 7-day trial.** One plan: $59 per website per month, everything included, prices include VAT. Cancel anytime.
 
 **Version 2.2:** Your approved SEO improvements can now be saved as real, lasting edits to your content — visible in your editor and kept even if you remove the plugin — instead of being applied only at page render. Opt-in, and fully reversible: revert any change in one click, or restore your original content on disconnect.
 
@@ -64,7 +64,7 @@ Works with any WordPress theme, page builders (Elementor, Divi, Beaver Builder),
 
 1. Install via WordPress plugin directory or upload to `/wp-content/plugins/seojuice/`
 2. Activate the plugin
-3. Sign up at https://seojuice.io and start your 14-day trial
+3. Sign up at https://seojuice.io and start your 7-day trial
 4. Add your WordPress site in your SEOJuice dashboard
 5. Optimizations start automatically
 
@@ -75,7 +75,7 @@ Go to Settings > SEOJuice to switch modes or manage cache.
 
 = Do I need a SEOJuice account? =
 
-Yes. Sign up at https://seojuice.io and start your 14-day trial.
+Yes. Sign up at https://seojuice.io and start your 7-day trial.
 
 = Will this slow down my website? =
 
@@ -95,7 +95,7 @@ By default, no — optimizations are applied dynamically at page render and your
 
 = Is there a free trial? =
 
-Yes — 14 days free, then $99 per website per month, incl. VAT. Cancel anytime; if you forget to cancel, we refund your first charge.
+Yes — 7 days free, then $59 per website per month, incl. VAT. Cancel anytime; if you forget to cancel, we refund your first charge.
 
 = Does the plugin add a link to my site? =
 
@@ -137,6 +137,12 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.8.0 =
+* Fixed: approving an SEO title no longer changes your post or page title (the heading visitors see). The new title goes into your SEO plugin's title field (Yoast SEO, Rank Math or SEOPress) and into the page's title tag. Without one of those plugins, SEOJuice shows the new title tag at page load and leaves your content alone.
+* Fixed: rolling back an SEO title restores your SEO plugin's previous title. Titles changed by earlier versions can still be rolled back.
+* Improved: rolling back or excluding a page now clears the SEOJuice cache at once, so visitors stop seeing the change right away.
+* New: when you are logged in, the admin bar shows how many SEOJuice changes are active on the page, with a "view as visitor" link to see the page as your visitors do.
 
 = 2.7.7 =
 * Fixed: removing or reverting SEOJuice edits no longer deletes content you changed. An edit you modified is kept, and only SEOJuice's marker is removed.
@@ -308,6 +314,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.8.0 =
+Important fix: SEO title changes now go to your SEO plugin's title field and never change your post or page title. Adds a "view as visitor" preview for logged-in editors.
 
 = 2.7.1 =
 Reliability fix: undoing a broken-link removal now restores every affected link.

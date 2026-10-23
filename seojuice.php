@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.7.7
+Version: 2.8.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -43,7 +43,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.7.7';
+const SEOJUICE_PLUGIN_VERSION = '2.8.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -240,6 +240,7 @@ function seojuice_init(): void {
 
     if ($mode === SEOJUICE_MODE_SSR) {
         add_action('template_redirect', 'seojuice_start_output_buffer', 1);
+        add_action('admin_bar_menu', 'seojuice_admin_bar_preview_node', 100);
     }
 }
 add_action('init', 'seojuice_init');
@@ -298,7 +299,11 @@ function seojuice_start_output_buffer(): void {
     }
     
     if (current_user_can('edit_posts')) {
-        return;
+        if (!seojuice_is_editor_preview()) {
+            return;
+        }
+        // The response now differs per user; keep page caches from storing it.
+        nocache_headers();
     }
     
     if (apply_filters('seojuice_skip_transformation', false)) {
@@ -311,6 +316,122 @@ function seojuice_start_output_buffer(): void {
     }
     
     ob_start('seojuice_transform_html');
+}
+
+// True when the request carries seojuice_preview=1 and a valid `seojuice_preview`
+// nonce, i.e. an editor asked to see the page as a visitor.
+function seojuice_is_editor_preview(): bool {
+    // phpcs:disable WordPress.Security.NonceVerification.Recommended -- This is the nonce check.
+    if (!isset($_GET['seojuice_preview'], $_GET['_wpnonce'])) {
+        return false;
+    }
+    if (sanitize_text_field(wp_unslash($_GET['seojuice_preview'])) !== '1') {
+        return false;
+    }
+    $nonce = sanitize_text_field(wp_unslash($_GET['_wpnonce']));
+    // phpcs:enable WordPress.Security.NonceVerification.Recommended
+    return (bool) wp_verify_nonce($nonce, 'seojuice_preview');
+}
+
+/**
+ * Count the changes the front-end transform applies from one payload.
+ *
+ * One per item the PHP transform or the enqueued loader.js applies: each
+ * non-empty meta field (title, h1, meta description, meta keywords, each og:*
+ * field), the structured-data block, each image with url + alt_text, each
+ * internal-link suggestion with keyword + url (one per distinct keyword, as
+ * the link injector does), each content diff with id, selector and a known
+ * operation (one per id), each accessibility[] entry, and each
+ * broken_link_fixes[] entry with broken_url and either action 'unlink' or
+ * action 'replace' with a non-empty replacement_url (loader.js ignores others).
+ */
+function seojuice_count_active_changes(array $api_data): int {
+    $count = 0;
+
+    $meta_keys = array('title', 'h1', 'meta_description', 'meta_keywords', 'og_title', 'og_description', 'og_url', 'og_image');
+    foreach ($meta_keys as $key) {
+        if (!empty($api_data[$key])) {
+            $count++;
+        }
+    }
+
+    if (!empty($api_data['structured_data']) && $api_data['structured_data'] !== 'null') {
+        $count++;
+    }
+
+    foreach ((isset($api_data['images']) && is_array($api_data['images'])) ? $api_data['images'] : array() as $img) {
+        if (is_array($img) && !empty($img['url']) && !empty($img['alt_text'])) {
+            $count++;
+        }
+    }
+
+    $keywords = array();
+    foreach ((isset($api_data['suggestions']) && is_array($api_data['suggestions'])) ? $api_data['suggestions'] : array() as $link) {
+        if (is_array($link) && !empty($link['keyword']) && !empty($link['url'])) {
+            $keywords[mb_strtolower((string) $link['keyword'], 'UTF-8')] = true;
+        }
+    }
+    $count += count($keywords);
+
+    $diff_ids = array();
+    $operations = array('replace', 'rewrite', 'insert_before', 'insert_after', 'delete');
+    foreach ((isset($api_data['diffs']) && is_array($api_data['diffs'])) ? $api_data['diffs'] : array() as $diff) {
+        if (!is_array($diff) || !isset($diff['id']) || empty($diff['selector']) || !in_array($diff['operation'] ?? null, $operations, true)) {
+            continue;
+        }
+        $diff_ids[(string) $diff['id']] = true;
+    }
+    $count += count($diff_ids);
+
+    foreach ((isset($api_data['accessibility']) && is_array($api_data['accessibility'])) ? $api_data['accessibility'] : array() as $element) {
+        if (is_array($element) && !empty($element)) {
+            $count++;
+        }
+    }
+
+    foreach ((isset($api_data['broken_link_fixes']) && is_array($api_data['broken_link_fixes'])) ? $api_data['broken_link_fixes'] : array() as $fix) {
+        if (!is_array($fix) || empty($fix['broken_url'])) {
+            continue;
+        }
+        $action = $fix['action'] ?? '';
+        if ($action === 'unlink' || ($action === 'replace' && !empty($fix['replacement_url']))) {
+            $count++;
+        }
+    }
+
+    return $count;
+}
+
+// Admin-bar entry for editors: how many SEOJuice changes the cached payload
+// holds for this page, plus a nonce link that renders the page as a visitor
+// sees it. Reads the cache only; never calls the API.
+function seojuice_admin_bar_preview_node($wp_admin_bar): void {
+    if (is_admin() || !is_singular() || !current_user_can('edit_posts')) {
+        return;
+    }
+
+    $api_data = seojuice_get_cached_api_data(seojuice_get_current_url());
+    if (is_array($api_data)) {
+        $count = seojuice_count_active_changes($api_data);
+        $noun = $count === 1 ? 'change' : 'changes';
+        $label = sprintf('SEOJuice: %d %s active on this page — view as visitor', $count, $noun);
+    } else {
+        $label = 'SEOJuice — view as visitor';
+    }
+
+    $href = add_query_arg(
+        array(
+            'seojuice_preview' => '1',
+            '_wpnonce' => wp_create_nonce('seojuice_preview'),
+        ),
+        get_permalink(get_queried_object_id())
+    );
+
+    $wp_admin_bar->add_node(array(
+        'id' => 'seojuice-preview',
+        'title' => esc_html($label),
+        'href' => esc_url($href),
+    ));
 }
 
 function seojuice_delayed_buffer_start(): void {
@@ -795,11 +916,136 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
     return $html;
 }
 
+function seojuice_img_read_attr(string $attributes, string $name): ?string {
+    if (!preg_match('/(?:^|\s)' . preg_quote($name, '/') . '\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i', $attributes, $m)) {
+        return null;
+    }
+    return (isset($m[1]) && $m[1] !== '') ? $m[1] : (isset($m[2]) ? $m[2] : '');
+}
+
+function seojuice_img_candidates(string $attributes): array {
+    $out = array();
+    foreach (array('src', 'data-src', 'data-lazy-src', 'data-lazy', 'data-original') as $name) {
+        $v = seojuice_img_read_attr($attributes, $name);
+        if ($v !== null && $v !== '') {
+            $out[] = $v;
+        }
+    }
+    foreach (array('srcset', 'data-srcset') as $name) {
+        $v = seojuice_img_read_attr($attributes, $name);
+        if ($v !== null && $v !== '') {
+            foreach (explode(',', $v) as $part) {
+                $pieces = preg_split('/\s+/', trim($part));
+                if (!empty($pieces[0])) {
+                    $out[] = $pieces[0];
+                }
+            }
+        }
+    }
+    return $out;
+}
+
+// Lowercase host plus non-default port; userinfo dropped (matches URL.host).
+function seojuice_img_host_port(array $u, string $scheme): string {
+    $host = strtolower((string) $u['host']);
+    $port = isset($u['port']) ? $u['port'] : null;
+    if ($port === null || ($scheme === 'http' && $port === 80) || ($scheme === 'https' && $port === 443)) {
+        return $host;
+    }
+    return $host . ':' . $port;
+}
+
+function seojuice_img_remove_dot_segments(string $path): string {
+    $out = array();
+    $segments = explode('/', $path);
+    $last = count($segments) - 1;
+    foreach ($segments as $i => $seg) {
+        if ($seg === '.') {
+            if ($i === $last) { $out[] = ''; }
+            continue;
+        }
+        if ($seg === '..') {
+            if (count($out) > 1) { array_pop($out); }
+            if ($i === $last) { $out[] = ''; }
+            continue;
+        }
+        $out[] = $seg;
+    }
+    return implode('/', $out);
+}
+
+// Absolute scheme/host/path for $ref resolved against $base, or null when unresolvable.
+function seojuice_img_resolve(string $ref, ?string $base): ?array {
+    $r = parse_url($ref);
+    if ($r === false) { return null; }
+    if (isset($r['scheme'])) {
+        if (!isset($r['host'])) { return null; }
+        $path = seojuice_img_remove_dot_segments(isset($r['path']) ? $r['path'] : '/');
+        return array(strtolower($r['scheme']), seojuice_img_host_port($r, strtolower($r['scheme'])), $path === '' ? '/' : $path);
+    }
+    if ($base === null || $base === '') { return null; }
+    $b = parse_url($base);
+    if ($b === false || !isset($b['scheme'], $b['host'])) { return null; }
+    $scheme = strtolower($b['scheme']);
+    $host = seojuice_img_host_port($b, $scheme);
+    if (strpos($ref, '//') === 0) {
+        $r2 = parse_url($scheme . ':' . $ref);
+        if ($r2 === false || !isset($r2['host'])) { return null; }
+        $host = seojuice_img_host_port($r2, $scheme);
+        $path = isset($r2['path']) ? $r2['path'] : '/';
+    } elseif (isset($r['path']) && strpos($r['path'], '/') === 0) {
+        $path = $r['path'];
+    } elseif (isset($r['path']) && $r['path'] !== '') {
+        $base_path = isset($b['path']) ? $b['path'] : '/';
+        $dir = substr($base_path, 0, (int) strrpos($base_path, '/') + 1);
+        $path = ($dir === '' ? '/' : $dir) . $r['path'];
+    } else {
+        $path = isset($b['path']) ? $b['path'] : '/';
+    }
+    $path = seojuice_img_remove_dot_segments($path);
+    return array($scheme, $host, $path === '' ? '/' : $path);
+}
+
+// Mirrors JS decodeURI: reserved escapes stay encoded, invalid UTF-8 keeps the input.
+function seojuice_img_decode_uri(string $path): string {
+    $parts = preg_split('/(%(?:3B|2F|3F|3A|40|26|3D|2B|24|2C|23))/i', $path, -1, PREG_SPLIT_DELIM_CAPTURE);
+    if ($parts === false) { return $path; }
+    foreach ($parts as $i => $part) {
+        if ($i % 2 === 0) {
+            $decoded = rawurldecode($part);
+            if (preg_match('//u', $decoded) !== 1) { return $path; }
+            $parts[$i] = $decoded;
+        }
+    }
+    return implode('', $parts);
+}
+
+// Match key shared with the worker: resolve against payload base, then the request URL,
+// then fall back to the raw string. data:/blob: candidates never match.
+function seojuice_img_match_key(string $candidate, ?string $base, ?string $request_url = null): ?string {
+    if ($candidate === '' || preg_match('/^(data|blob):/i', $candidate)) {
+        return null;
+    }
+    $parts = seojuice_img_resolve($candidate, $base);
+    if ($parts === null && $request_url !== null) {
+        $parts = seojuice_img_resolve($candidate, $request_url);
+    }
+    if ($parts === null) {
+        return seojuice_normalize_image_url($candidate);
+    }
+    return seojuice_normalize_image_url($parts[0] . '://' . $parts[1] . seojuice_img_decode_uri($parts[2]));
+}
+
 function seojuice_transform_images(string $html, array $api_data): string {
     if (!isset($api_data['images']) || !is_array($api_data['images']) || empty($api_data['images'])) {
         return $html;
     }
     
+    $base = (isset($api_data['base']) && is_string($api_data['base']) && $api_data['base'] !== '') ? $api_data['base'] : null;
+    $request_url = (isset($_SERVER['HTTP_HOST'], $_SERVER['REQUEST_URI']))
+        ? ((function_exists('is_ssl') && is_ssl()) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI']
+        : null;
+
     $image_map = array();
     foreach ($api_data['images'] as $img) {
         if (!is_array($img)) {
@@ -807,8 +1053,10 @@ function seojuice_transform_images(string $html, array $api_data): string {
         }
         
         if (!empty($img['url']) && !empty($img['alt_text'])) {
-            $normalized_url = seojuice_normalize_image_url($img['url']);
-            $image_map[$normalized_url] = $img['alt_text'];
+            $key = seojuice_img_match_key((string) $img['url'], $base, $request_url);
+            if ($key !== null) {
+                $image_map[$key] = $img['alt_text'];
+            }
         }
     }
     
@@ -818,28 +1066,21 @@ function seojuice_transform_images(string $html, array $api_data): string {
     
     $html = preg_replace_callback(
         '/<img([^>]+)>/i',
-        function($matches) use ($image_map) {
+        function($matches) use ($image_map, $base, $request_url) {
             $img_tag = $matches[0];
             $attributes = $matches[1];
             
-            $src_patterns = array(
-                'src',
-                'data-src',
-                'data-lazy-src',
-                'data-original'
-            );
-            
             $src = null;
-            foreach ($src_patterns as $pattern) {
-                if (preg_match('/' . $pattern . '=["\']([^"\']+)["\']/', $attributes, $src_match)) {
-                    $src = $src_match[1];
+            foreach (seojuice_img_candidates($attributes) as $candidate) {
+                $key = seojuice_img_match_key($candidate, $base, $request_url);
+                if ($key !== null && isset($image_map[$key])) {
+                    $src = $key;
                     break;
                 }
             }
-            
-            if ($src) {
-                $normalized_src = seojuice_normalize_image_url($src);
-                
+
+            if ($src !== null) {
+                $normalized_src = $src;
                 if (isset($image_map[$normalized_src])) {
                     $existing_alt = '';
                     if (preg_match('/alt=["\']([^"\']*)["\']/', $img_tag, $alt_match)) {
@@ -1792,8 +2033,26 @@ function seojuice_rest_permission_check($request) {
 // Advertised because the inline alt op (seojuice_apply_inline_alt) exists; an old plugin must not claim it.
 const SEOJUICE_CAP_ALT_INLINE = true;
 
+// Title keys of the SEO plugins that are active. AIOSEO is not supported: with only
+// AIOSEO active this is empty and the server serves the title at runtime.
+function seojuice_active_seo_title_keys() {
+    $keys = array();
+    if (defined('WPSEO_VERSION')) { $keys[] = '_yoast_wpseo_title'; }
+    if (class_exists('RankMath')) { $keys[] = 'rank_math_title'; }
+    if (defined('SEOPRESS_VERSION')) { $keys[] = '_seopress_titles_title'; }
+    return $keys;
+}
+
+function seojuice_read_seo_title($post_id) {
+    foreach (seojuice_active_seo_title_keys() as $k) {
+        $v = (string) get_post_meta($post_id, $k, true);
+        if ($v !== '') { return $v; }
+    }
+    return '';
+}
+
 function seojuice_capabilities() {
-    $caps = array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear', 'apply_reasons', 'content_save_guard');
+    $caps = array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear', 'apply_reasons', 'content_save_guard', 'seo_title');
     if (SEOJUICE_CAP_ALT_INLINE) {
         $caps[] = 'alt_inline';
     }
@@ -2260,6 +2519,7 @@ function seojuice_rest_get_post($request) {
         return new WP_REST_Response(array(
             'id' => $post->ID,
             'title' => $post->post_title,
+            'seo_title' => seojuice_read_seo_title($post_id),
             'status' => $post->post_status,
             'url' => get_permalink($post->ID),
             'edit_url' => get_edit_post_link($post->ID, 'raw'),
@@ -3442,17 +3702,26 @@ function seojuice_rest_apply_changes($request) {
         } elseif ($type === 'register') {
             $results[(string) $cs_id] = 'applied';
             $persisted_ids[] = $cs_id;
-        } elseif ($type === 'post_title') {
-            $post = get_post($post_id);
+        } elseif ($type === 'seo_title') {
             $new = isset($payload['title']) ? sanitize_text_field($payload['title']) : '';
-            if ($post && $new !== '') {
-                seojuice_record_field_version($post_id, intval($cs_id), 'post_title', $post->post_title, $new);
-                seojuice_update_post(array('ID' => $post_id, 'post_title' => $new));
-                $results[(string) $cs_id] = 'applied';
-                $persisted_ids[] = $cs_id;
-            } else {
+            $keys = seojuice_active_seo_title_keys();
+            if ($new === '') {
                 $results[(string) $cs_id] = 'skipped';
                 $reasons[(string) $cs_id] = 'invalid_payload';
+            } elseif (empty($keys)) {
+                $results[(string) $cs_id] = 'skipped';
+                $reasons[(string) $cs_id] = 'no_seo_plugin';
+            } else {
+                $before = array(); $wrote_map = array();
+                foreach ($keys as $k) {
+                    $before[$k] = array('present' => metadata_exists('post', $post_id, $k),
+                                        'value' => (string) get_post_meta($post_id, $k, true));
+                    seojuice_update_post_meta($post_id, $k, $new);
+                    $wrote_map[$k] = $new;
+                }
+                seojuice_record_meta_version($post_id, intval($cs_id), $before, '', $wrote_map);
+                $results[(string) $cs_id] = 'applied';
+                $persisted_ids[] = $cs_id;
             }
         } elseif ($type === 'og') {
             $map = array(
