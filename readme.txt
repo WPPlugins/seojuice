@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.8.0
+Stable tag: 2.8.1
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,10 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.8.1 =
+* Fixed: rolling back two SEOJuice changes to the same field, in any order, now restores your original value. Before, rolling back the older change first could bring it back.
+* Fixed: an edit you made yourself between two SEOJuice changes is kept when you roll those changes back.
 
 = 2.8.0 =
 * Fixed: approving an SEO title no longer changes your post or page title (the heading visitors see). The new title goes into your SEO plugin's title field (Yoast SEO, Rank Math or SEOPress) and into the page's title tag. Without one of those plugins, SEOJuice shows the new title tag at page load and leaves your content alone.
@@ -314,6 +318,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.8.1 =
+Rollback fix: rolling back SEOJuice changes in any order now restores the right value and keeps your own edits.
 
 = 2.8.0 =
 Important fix: SEO title changes now go to your SEO plugin's title field and never change your post or page title. Adds a "view as visitor" preview for logged-in editors.

@@ -233,15 +233,29 @@ function seojuice_record_content_diff_version(int $post_id, int $cs_id, array $b
     seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
 
+// Index of the nearest entry after $i, from another changeset, whose $section
+// (`before` or `before_fields`) records $key; null when none. That entry wrote
+// over entry $i's value, so it now owns the live value for $key.
+function seojuice_history_next_owner(array $h, int $i, int $cs_id, string $section, string $key): ?int {
+    for ($j = $i + 1, $n = count($h); $j < $n; $j++) {
+        if ((int) ($h[$j]['cs'] ?? 0) === $cs_id) { continue; }
+        if (isset($h[$j][$section]) && is_array($h[$j][$section]) && array_key_exists($key, $h[$j][$section])) {
+            return $j;
+        }
+    }
+    return null;
+}
+
 function seojuice_revert_changeset(int $post_id, int $cs_id): array {
     $h = seojuice_get_history($post_id);
-    $kept = array();
+    $drop = array();
     $skipped = array();
     $content_diff_handled = false;
     $outcome = null;
     $blocked = false;
-    foreach ($h as $entry) {
-        if ((int) ($entry['cs'] ?? 0) !== $cs_id) { $kept[] = $entry; continue; }
+    foreach (array_keys($h) as $i) {
+        $entry = $h[$i];
+        if ((int) ($entry['cs'] ?? 0) !== $cs_id) { continue; }
         if (($entry['type'] ?? '') === 'content_diff') {
             $content_diff_handled = true;
             $post = get_post($post_id);
@@ -250,7 +264,6 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
                 if ($res['content'] !== $post->post_content && seojuice_save_would_strip_content((string) $post->post_content)) {
                     $blocked = true;
                     $outcome = 'blocked';
-                    $kept[] = $entry;
                     continue;
                 }
                 if ($res['content'] !== $post->post_content) { seojuice_update_post(array('ID' => $post_id, 'post_content' => $res['content'])); }
@@ -258,8 +271,24 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
                 if (isset($res['outcome'])) { $outcome = $res['outcome']; }
             }
         }
+        $drop[$i] = true;
+        // A later live change wrote over this key: leave the live value and hand
+        // this entry's before to that change, so rolling it back skips this value.
         $wrote = (isset($entry['wrote']) && is_array($entry['wrote'])) ? $entry['wrote'] : null;
         foreach (($entry['before'] ?? array()) as $key => $rec) {
+            // Only an entry that proves what it wrote may chain: when the next
+            // entry's before is that write, hand it this before value. When a client
+            // value sits between them, the next entry already restores the client
+            // value; drop this record. Legacy entries (no wrote) keep the blind replay.
+            $owner = ($wrote !== null && array_key_exists($key, $wrote))
+                ? seojuice_history_next_owner($h, $i, $cs_id, 'before', (string) $key) : null;
+            if ($owner !== null) {
+                $next = $h[$owner]['before'][$key];
+                if (!empty($next['present']) && (string) ($next['value'] ?? '') === (string) $wrote[$key]) {
+                    $h[$owner]['before'][$key] = $rec;
+                }
+                continue;
+            }
             if ($wrote !== null && array_key_exists($key, $wrote)
                 && (string) get_post_meta($post_id, $key, true) !== (string) $wrote[$key]) {
                 $skipped[] = $key;
@@ -270,6 +299,14 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
         }
         $wf = (isset($entry['wrote_fields']) && is_array($entry['wrote_fields'])) ? $entry['wrote_fields'] : null;
         foreach (($entry['before_fields'] ?? array()) as $field => $rec) {
+            $owner = ($wf !== null && array_key_exists($field, $wf))
+                ? seojuice_history_next_owner($h, $i, $cs_id, 'before_fields', (string) $field) : null;
+            if ($owner !== null) {
+                if ((string) ($h[$owner]['before_fields'][$field]['value'] ?? '') === (string) $wf[$field]) {
+                    $h[$owner]['before_fields'][$field] = $rec;
+                }
+                continue;
+            }
             if ($wf !== null && array_key_exists($field, $wf)) {
                 $post = get_post($post_id);
                 $cur = ($post && $field === 'post_title') ? (string) $post->post_title : '';
@@ -277,6 +314,10 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
             }
             seojuice_update_post(array('ID' => $post_id, $field => $rec['value']));
         }
+    }
+    $kept = array();
+    foreach ($h as $i => $entry) {
+        if (!isset($drop[$i])) { $kept[] = $entry; }
     }
     seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($kept));
     if (!$blocked) { seojuice_drop_persisted($post_id, $cs_id); }
@@ -720,13 +761,18 @@ function seojuice_restore_post_from_history(int $post_id): array {
     // Reverse-replay: applying each entry's `before` latest->earliest lands on
     // the earliest entry's before = the true pre-SEOJuice value. Drift-aware:
     // if the client edited a key/field since we wrote it, leave their value.
+    // Only the latest entry for a key judges drift; once it finds a client edit,
+    // earlier entries for that key leave it too.
+    $drifted = array();
     for ($i = count($h) - 1; $i >= 0; $i--) {
         $entry = $h[$i];
         $wrote = (isset($entry['wrote']) && is_array($entry['wrote'])) ? $entry['wrote'] : null;
         foreach (($entry['before'] ?? array()) as $key => $rec) {
+            if (isset($drifted['m:' . $key])) { continue; }
             if ($wrote !== null && array_key_exists($key, $wrote)
                 && (string) get_post_meta($post_id, $key, true) !== (string) $wrote[$key]) {
                 $skipped[] = $key;
+                $drifted['m:' . $key] = true;
                 continue;
             }
             if (!empty($rec['present'])) { seojuice_update_post_meta($post_id, $key, $rec['value']); }
@@ -735,10 +781,11 @@ function seojuice_restore_post_from_history(int $post_id): array {
         $wf = (isset($entry['wrote_fields']) && is_array($entry['wrote_fields'])) ? $entry['wrote_fields'] : null;
         if (!empty($entry['before_fields']) && is_array($entry['before_fields'])) {
             foreach ($entry['before_fields'] as $field => $rec) {
+                if (isset($drifted['f:' . $field])) { continue; }
                 if ($wf !== null && array_key_exists($field, $wf)) {
                     $post = get_post($post_id);
                     $cur = ($post && $field === 'post_title') ? (string) $post->post_title : '';
-                    if ($cur !== (string) $wf[$field]) { $skipped[] = $field; continue; }
+                    if ($cur !== (string) $wf[$field]) { $skipped[] = $field; $drifted['f:' . $field] = true; continue; }
                 }
                 seojuice_update_post(array('ID' => $post_id, $field => $rec['value']));
             }
