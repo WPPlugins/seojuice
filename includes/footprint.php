@@ -211,13 +211,14 @@ function seojuice_record_meta_version(int $post_id, int $cs_id, array $before, s
     seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
 
-function seojuice_record_field_version(int $post_id, int $cs_id, string $field, $before_value, $wrote_value = null): void {
+function seojuice_record_field_version(int $post_id, int $cs_id, string $field, $before_value, $wrote_value = null, array $meta_before = array(), array $meta_wrote = array()): void {
     $h = seojuice_get_history($post_id);
     $entry = array(
-        'cs' => $cs_id, 'ts' => time(), 'before' => array(),
+        'cs' => $cs_id, 'ts' => time(), 'before' => $meta_before,
         'before_fields' => array($field => array('value' => $before_value)),
     );
     if ($wrote_value !== null) { $entry['wrote_fields'] = array($field => $wrote_value); }
+    if (!empty($meta_wrote)) { $entry['wrote'] = $meta_wrote; }
     $h[] = $entry;
     seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($h));
 }
@@ -246,10 +247,103 @@ function seojuice_history_next_owner(array $h, int $i, int $cs_id, string $secti
     return null;
 }
 
+// Title variables an SEO plugin template can hold; a pin replaces them with the old post_title.
+function seojuice_title_template_vars(): array {
+    return array('%%title%%', '%title%', '%%post_title%%');
+}
+
+// A history entry written by a heading change: it records post_title in before_fields.
+function seojuice_history_is_heading(array $e): bool {
+    return ($e['type'] ?? '') !== 'content_diff'
+        && isset($e['before_fields']['post_title']) && is_array($e['before_fields']['post_title']);
+}
+
+// A search-title rollback hands its key to the heading entries that passed it through
+// (spec 2.4). Those entries recorded the title key with before equal to this entry's wrote.
+// Leaving the key as it is, or restoring a value that is empty or built from post_title,
+// would let the heading show in the search title. So the key gets the pin the heading
+// needs (the restored template with the old post_title), and the heading entries take it
+// over: the first one restores the title's before, so rolling it back removes the pin.
+// Returns false when no heading entry follows, so the plain splice rules apply.
+function seojuice_revert_title_into_headings(int $post_id, array &$h, int $i, string $key, array $rec, string $s_wrote, array &$key_out): bool {
+    $chain = array();
+    $expected = $s_wrote;
+    $cs_id = (int) ($h[$i]['cs'] ?? 0);
+    $follow = null;
+    for ($j = $i + 1, $n = count($h); $j < $n; $j++) {
+        $e = $h[$j];
+        if ((int) ($e['cs'] ?? 0) === $cs_id || !isset($e['before'][$key])) { continue; }
+        $b = $e['before'][$key];
+        $passes = seojuice_history_is_heading($e) && !empty($b['present'])
+            && (string) ($b['value'] ?? '') === $expected
+            && isset($e['wrote']) && is_array($e['wrote']) && array_key_exists($key, $e['wrote']);
+        if (!$passes) { $follow = $j; break; }
+        $chain[] = $j;
+        $expected = (string) $e['wrote'][$key];
+    }
+    if (!$chain) { return false; }
+
+    if ($follow === null && (string) get_post_meta($post_id, $key, true) !== $expected) {
+        $key_out[$key] = 'kept_edit';
+        return true;
+    }
+    $rec_val = (string) ($rec['value'] ?? '');
+    $final = array('present' => !empty($rec['present']), 'value' => $rec_val);
+    $tpl = $rec_val;
+    if ($tpl === '' && function_exists('seojuice_default_title_template')) {
+        $post = get_post($post_id);
+        $tpl = seojuice_default_title_template($key, $post ? (string) ($post->post_type ?? 'post') : 'post');
+    }
+    $has_var = false;
+    foreach (seojuice_title_template_vars() as $v) { if (strpos($tpl, $v) !== false) { $has_var = true; break; } }
+    if ($has_var) {
+        $old = (string) ($h[$chain[0]]['before_fields']['post_title']['value'] ?? '');
+        $final = array('present' => true, 'value' => str_replace(seojuice_title_template_vars(), $old, $tpl));
+    }
+    foreach ($chain as $n => $j) {
+        $h[$j]['before'][$key] = $n === 0 ? $rec : $final;
+        $h[$j]['wrote'][$key] = $final['value'];
+    }
+    if ($follow !== null) {
+        $fb = $h[$follow]['before'][$key];
+        if (!empty($fb['present']) && (string) ($fb['value'] ?? '') === $expected) { $h[$follow]['before'][$key] = $final; }
+        return true;
+    }
+    if ($final['present']) { seojuice_update_post_meta($post_id, $key, $final['value']); $key_out[$key] = 'restored'; }
+    else { delete_post_meta($post_id, $key); $key_out[$key] = 'absent_restored'; }
+    return true;
+}
+
+// Without an SEO plugin a heading is held by the pin key. When no search title is live
+// after a rollback and a heading entry never wrote its pin (it was applied while a
+// search title overrode the title), write the pin now: the pre-heading post_title.
+function seojuice_guard_core_pin(int $post_id, array &$h): void {
+    $pin = '_seojuice_h1_pin';
+    if ((string) get_post_meta($post_id, '_seojuice_seo_title', true) !== ''
+        || (string) get_post_meta($post_id, $pin, true) !== '') { return; }
+    $open = array();
+    foreach ($h as $j => $e) {
+        if (seojuice_history_is_heading($e) && isset($e['wrote'][$pin]) && (string) $e['wrote'][$pin] === '') { $open[] = $j; }
+    }
+    if (!$open) { return; }
+    $old = (string) ($h[$open[0]]['before_fields']['post_title']['value'] ?? '');
+    if ($old === '') { return; }
+    seojuice_update_post_meta($post_id, $pin, $old);
+    foreach ($open as $n => $j) {
+        $h[$j]['wrote'][$pin] = $old;
+        if ($n > 0) { $h[$j]['before'][$pin] = array('present' => true, 'value' => $old); }
+    }
+}
+
+// Returns skipped (keys and fields left because the client changed them), content_diff,
+// outcome, and key_outcomes: key or field => restored | kept_edit | absent_restored.
+// A key handed to a later live change has no outcome: it stays as that change left it.
 function seojuice_revert_changeset(int $post_id, int $cs_id): array {
     $h = seojuice_get_history($post_id);
     $drop = array();
     $skipped = array();
+    $key_out = array();
+    $own_title_touched = false;
     $content_diff_handled = false;
     $outcome = null;
     $blocked = false;
@@ -269,6 +363,9 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
                 if ($res['content'] !== $post->post_content) { seojuice_update_post(array('ID' => $post_id, 'post_content' => $res['content'])); }
                 if (!$res['reverted'] && !empty($res['skipped'])) { $skipped[] = 'content'; }
                 if (isset($res['outcome'])) { $outcome = $res['outcome']; }
+                $co = (string) ($res['outcome'] ?? '');
+                if (in_array($co, array('drift_kept', 'marker_stripped'), true)) { $key_out['content'] = 'kept_edit'; }
+                elseif (!empty($res['reverted'])) { $key_out['content'] = 'restored'; }
             }
         }
         $drop[$i] = true;
@@ -276,6 +373,12 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
         // this entry's before to that change, so rolling it back skips this value.
         $wrote = (isset($entry['wrote']) && is_array($entry['wrote'])) ? $entry['wrote'] : null;
         foreach (($entry['before'] ?? array()) as $key => $rec) {
+            if ($key === '_seojuice_seo_title') { $own_title_touched = true; }
+            // A search title followed by heading entries that passed its key through.
+            if ($wrote !== null && array_key_exists($key, $wrote) && !seojuice_history_is_heading($entry)
+                && seojuice_revert_title_into_headings($post_id, $h, $i, (string) $key, $rec, (string) $wrote[$key], $key_out)) {
+                continue;
+            }
             // Only an entry that proves what it wrote may chain: when the next
             // entry's before is that write, hand it this before value. When a client
             // value sits between them, the next entry already restores the client
@@ -292,10 +395,11 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
             if ($wrote !== null && array_key_exists($key, $wrote)
                 && (string) get_post_meta($post_id, $key, true) !== (string) $wrote[$key]) {
                 $skipped[] = $key;
+                $key_out[$key] = 'kept_edit';
                 continue;
             }
-            if (!empty($rec['present'])) { seojuice_update_post_meta($post_id, $key, $rec['value']); }
-            else { delete_post_meta($post_id, $key); }
+            if (!empty($rec['present'])) { seojuice_update_post_meta($post_id, $key, $rec['value']); $key_out[$key] = 'restored'; }
+            else { delete_post_meta($post_id, $key); $key_out[$key] = 'absent_restored'; }
         }
         $wf = (isset($entry['wrote_fields']) && is_array($entry['wrote_fields'])) ? $entry['wrote_fields'] : null;
         foreach (($entry['before_fields'] ?? array()) as $field => $rec) {
@@ -310,18 +414,20 @@ function seojuice_revert_changeset(int $post_id, int $cs_id): array {
             if ($wf !== null && array_key_exists($field, $wf)) {
                 $post = get_post($post_id);
                 $cur = ($post && $field === 'post_title') ? (string) $post->post_title : '';
-                if ($cur !== (string) $wf[$field]) { $skipped[] = $field; continue; }
+                if ($cur !== (string) $wf[$field]) { $skipped[] = $field; $key_out[$field] = 'kept_edit'; continue; }
             }
             seojuice_update_post(array('ID' => $post_id, $field => $rec['value']));
+            $key_out[$field] = 'restored';
         }
     }
     $kept = array();
     foreach ($h as $i => $entry) {
         if (!isset($drop[$i])) { $kept[] = $entry; }
     }
+    if ($own_title_touched) { seojuice_guard_core_pin($post_id, $kept); }
     seojuice_update_post_meta($post_id, '_seojuice_history', wp_json_encode($kept));
     if (!$blocked) { seojuice_drop_persisted($post_id, $cs_id); }
-    return array('skipped' => $skipped, 'content_diff' => $content_diff_handled, 'outcome' => $outcome);
+    return array('skipped' => $skipped, 'content_diff' => $content_diff_handled, 'outcome' => $outcome, 'key_outcomes' => $key_out);
 }
 
 // Alt text lives on the attachment (`_wp_attachment_image_alt`), not the content
