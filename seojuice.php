@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.9.0
+Version: 2.10.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -43,7 +43,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.9.0';
+const SEOJUICE_PLUGIN_VERSION = '2.10.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -762,6 +762,123 @@ function seojuice_replace_or_inject_tag(string $html, string $find_pattern, stri
 }
 
 /**
+ * <meta> tags inside <head>, as byte spans plus parsed attributes. Tags inside
+ * comments, <script>, <style>, <noscript> and <template> are skipped, and so is
+ * everything after </head>. Quoted values may contain '>' and apostrophes.
+ *
+ * @return array{head_end:int, tags:array<int,array{0:int,1:int,2:array<string,string>}>}|null
+ */
+function seojuice_head_meta_spans(string $html): ?array {
+    // Walk forward once: comments and script-like blocks are skipped, the first </head>
+    // outside them ends the head. Nothing after it is scanned.
+    $skip = array();
+    $head_end = null;
+    $offset = 0;
+    $scan = '/<!--.*?(?:-->|$)|<(script|style|noscript|template)\b.*?(?:<\/\1\s*>|$)|<\/head\s*>/is';
+    while (preg_match($scan, $html, $hit, PREG_OFFSET_CAPTURE, $offset)) {
+        if (stripos($hit[0][0], '</head') === 0) {
+            $head_end = $hit[0][1];
+            break;
+        }
+        $end = $hit[0][1] + strlen($hit[0][0]);
+        $skip[] = array($hit[0][1], $end);
+        $offset = $end;
+    }
+    if ($head_end === null) {
+        return null;
+    }
+    $head = substr($html, 0, $head_end);
+    $tags = array();
+    if (preg_match_all('/<meta\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>/i', $head, $m, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+        foreach ($m as $hit) {
+            $start = $hit[0][1];
+            $inside = false;
+            foreach ($skip as $range) {
+                if ($start >= $range[0] && $start < $range[1]) { $inside = true; break; }
+            }
+            if ($inside) { continue; }
+            $attrs = array();
+            if (preg_match_all('/([^\s"\'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?/', $hit[1][0], $a, PREG_SET_ORDER)) {
+                foreach ($a as $pair) {
+                    $name = strtolower($pair[1]);
+                    if (isset($attrs[$name])) { continue; }
+                    $attrs[$name] = ($pair[2] ?? '') !== '' ? $pair[2] : (($pair[3] ?? '') !== '' ? $pair[3] : ($pair[4] ?? ''));
+                }
+            }
+            $tags[] = array($start, strlen($hit[0][0]), $attrs);
+        }
+    }
+    return array('head_end' => $head_end, 'tags' => $tags);
+}
+
+function seojuice_meta_span_matches(array $span, string $attr, string $key): bool {
+    $v = $span[2][strtolower($attr)] ?? null;
+    return $v !== null && strtolower(trim($v)) === strtolower($key);
+}
+
+/**
+ * Replace the first head <meta> whose $attr (name|property) equals $key, in any
+ * attribute order and quote style; insert $new_tag before </head> when none
+ * matches. $insert=false makes it replace-only. Splices strings, never
+ * re-serialises the page.
+ */
+function seojuice_replace_meta_tag(string $html, string $attr, string $key, string $new_tag, bool $insert = true): string {
+    $found = seojuice_head_meta_spans($html);
+    if ($found === null) {
+        return $html;
+    }
+    $matches = array();
+    foreach ($found['tags'] as $span) {
+        if (seojuice_meta_span_matches($span, $attr, $key)) {
+            $matches[] = $span;
+        }
+    }
+    if ($matches) {
+        // Later duplicates go, back to front so earlier offsets stay valid.
+        foreach (array_reverse(array_slice($matches, 1)) as $dup) {
+            $len = $dup[1];
+            if (substr($html, $dup[0] + $len, 1) === "\n") { $len++; }
+            $html = substr($html, 0, $dup[0]) . substr($html, $dup[0] + $len);
+        }
+        return substr($html, 0, $matches[0][0]) . $new_tag . substr($html, $matches[0][0] + $matches[0][1]);
+    }
+    if (!$insert) {
+        return $html;
+    }
+    return substr($html, 0, $found['head_end']) . $new_tag . "\n" . substr($html, $found['head_end']);
+}
+
+// Sizes, alt and the Twitter card image describe the old picture once og:image changes.
+function seojuice_sync_image_companions(string $html, string $image_url): string {
+    $companions = array('og:image:width', 'og:image:height', 'og:image:secure_url', 'og:image:alt');
+    $html = seojuice_remove_meta_tags($html, 'property', $companions);
+    $html = seojuice_remove_meta_tags($html, 'name', $companions);
+    foreach (array('name', 'property') as $tw_attr) {
+        $tw = '<meta ' . $tw_attr . '="twitter:image" content="' . esc_url($image_url) . '">';
+        $html = seojuice_replace_meta_tag($html, $tw_attr, 'twitter:image', $tw, false);
+    }
+    return $html;
+}
+
+function seojuice_remove_meta_tags(string $html, string $attr, array $keys): string {
+    $found = seojuice_head_meta_spans($html);
+    if ($found === null) {
+        return $html;
+    }
+    foreach (array_reverse($found['tags']) as $span) {
+        foreach ($keys as $key) {
+            if (seojuice_meta_span_matches($span, $attr, $key)) {
+                $len = $span[1];
+                if (substr($html, $span[0] + $len, 1) === "\n") { $len++; }
+                $html = substr($html, 0, $span[0]) . substr($html, $span[0] + $len);
+                break;
+            }
+        }
+    }
+    return $html;
+}
+
+/**
  * Normalize a decoded JSON-LD payload into a flat list of node arrays.
  * Handles the three shapes schema.org allows: a single node (has '@type'),
  * a '@graph' wrapper, or an already-flat list of nodes.
@@ -780,6 +897,54 @@ function seojuice_normalize_schema_nodes($decoded): array {
 }
 
 /**
+ * Types that make a proposed schema @type redundant. Static lists mirrored
+ * in the Python engine, loader.js and the SSR worker; one shared case table
+ * (tests/fixtures/schema_covers_cases.json) drives every copy.
+ */
+function seojuice_schema_covers(): array {
+    return array(
+        'Article' => array(
+            'Article', 'BlogPosting', 'NewsArticle', 'TechArticle', 'ScholarlyArticle', 'Report'
+        ),
+        'WebPage' => array(
+            'WebPage', 'CollectionPage', 'AboutPage', 'ContactPage', 'ItemPage', 'ProfilePage', 'FAQPage',
+            'QAPage', 'SearchResultsPage', 'CheckoutPage', 'MedicalWebPage', 'RealEstateListing'
+        ),
+        'Organization' => array(
+            'Organization', 'Corporation', 'NGO', 'EducationalOrganization', 'School', 'CollegeOrUniversity',
+            'ElementarySchool', 'HighSchool', 'MiddleSchool', 'Preschool', 'GovernmentOrganization',
+            'NewsMediaOrganization', 'MedicalOrganization', 'ResearchOrganization', 'SportsOrganization',
+            'SportsTeam', 'PerformingGroup', 'OnlineBusiness', 'OnlineStore', 'Airline', 'Consortium',
+            'LibrarySystem', 'WorkersUnion', 'LocalBusiness', 'AccountingService', 'AutomotiveBusiness',
+            'AutoDealer', 'AutoRepair', 'Dentist', 'EmergencyService', 'EntertainmentBusiness',
+            'FinancialService', 'FoodEstablishment', 'Bakery', 'BarOrPub', 'CafeOrCoffeeShop', 'Restaurant',
+            'GovernmentOffice', 'HealthAndBeautyBusiness', 'BeautySalon', 'DaySpa', 'HairSalon',
+            'HomeAndConstructionBusiness', 'Electrician', 'GeneralContractor', 'Plumber', 'InternetCafe',
+            'LegalService', 'Attorney', 'Notary', 'LodgingBusiness', 'Hotel', 'Hostel', 'Motel',
+            'MedicalBusiness', 'Pharmacy', 'Physician', 'ProfessionalService', 'RealEstateAgent',
+            'RecyclingCenter', 'SelfStorage', 'ShoppingCenter', 'SportsActivityLocation', 'Store',
+            'TouristInformationCenter', 'TravelAgency', 'Person'
+        ),
+    );
+}
+
+function seojuice_schema_type_covered(string $proposed, array $present): bool {
+    $covers = seojuice_schema_covers();
+    $covering = isset($covers[$proposed]) ? $covers[$proposed] : array($proposed);
+    return count(array_intersect($covering, $present)) > 0;
+}
+
+function seojuice_strip_own_schema(string $html): string {
+    return preg_replace_callback(
+        '/<script([^>]+type=["\']application\/ld\+json["\'][^>]*)>.*?<\/script>\n?/is',
+        static function (array $m): string {
+            return preg_match('/\sdata-seojuice(?=[\s=>\/]|$)/i', $m[1]) ? '' : $m[0];
+        },
+        $html
+    );
+}
+
+/**
  * Collect every '@type' already present in the page's existing
  * <script type="application/ld+json"> blocks. Malformed blocks are
  * skipped, never fatal.
@@ -787,11 +952,15 @@ function seojuice_normalize_schema_nodes($decoded): array {
 function seojuice_existing_schema_types(string $html): array {
     $types = array();
 
-    if (!preg_match_all('/<script[^>]+type=["\']application\/ld\+json["\'][^>]*>(.*?)<\/script>/is', $html, $matches)) {
+    if (!preg_match_all('/<script([^>]+type=["\']application\/ld\+json["\'][^>]*)>(.*?)<\/script>/is', $html, $matches)) {
         return $types;
     }
 
-    foreach ($matches[1] as $block) {
+    foreach ($matches[2] as $i => $block) {
+        // Our own injected schema (tagged) is not the site's schema.
+        if (preg_match('/\sdata-seojuice(?=[\s=>\/]|$)/i', $matches[1][$i])) {
+            continue;
+        }
         $decoded = json_decode(trim($block), true);
         if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
             continue;
@@ -818,7 +987,6 @@ function seojuice_existing_schema_types(string $html): array {
  * types are already present. Nodes with no '@type' are always kept.
  */
 function seojuice_filter_missing_schema_nodes(array $nodes, array $present): array {
-    $present_lookup = array_fill_keys($present, true);
     $missing = array();
 
     foreach ($nodes as $node) {
@@ -829,7 +997,7 @@ function seojuice_filter_missing_schema_nodes(array $nodes, array $present): arr
 
         $all_present = true;
         foreach ((array) $node['@type'] as $type) {
-            if (!is_string($type) || !isset($present_lookup[$type])) {
+            if (!is_string($type) || !seojuice_schema_type_covered($type, $present)) {
                 $all_present = false;
                 break;
             }
@@ -853,32 +1021,32 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
         array(
             'key'     => 'meta_description',
             'build'   => static function(string $val): string { return '<meta name="description" content="' . esc_attr($val) . '">'; },
-            'pattern' => '/<meta\s+name=["\']description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'name', 'match' => 'description',
         ),
         array(
             'key'     => 'meta_keywords',
             'build'   => static function(string $val): string { return '<meta name="keywords" content="' . esc_attr($val) . '">'; },
-            'pattern' => '/<meta\s+name=["\']keywords["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'name', 'match' => 'keywords',
         ),
         array(
             'key'     => 'og_title',
             'build'   => static function(string $val): string { return '<meta property="og:title" content="' . esc_attr($val) . '">'; },
-            'pattern' => '/<meta\s+property=["\']og:title["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'property', 'match' => 'og:title',
         ),
         array(
             'key'     => 'og_description',
             'build'   => static function(string $val): string { return '<meta property="og:description" content="' . esc_attr($val) . '">'; },
-            'pattern' => '/<meta\s+property=["\']og:description["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'property', 'match' => 'og:description',
         ),
         array(
             'key'     => 'og_url',
             'build'   => static function(string $val): string { return '<meta property="og:url" content="' . esc_url($val) . '">'; },
-            'pattern' => '/<meta\s+property=["\']og:url["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'property', 'match' => 'og:url',
         ),
         array(
             'key'     => 'og_image',
             'build'   => static function(string $val): string { return '<meta property="og:image" content="' . esc_url($val) . '">'; },
-            'pattern' => '/<meta\s+property=["\']og:image["\']\s+content=["\'][^"\']*["\']\s*\/?>/i',
+            'attr'    => 'property', 'match' => 'og:image',
         ),
     );
 
@@ -886,7 +1054,14 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
         $value = $api_data[$tag['key']] ?? '';
         if (!empty($value)) {
             $new_tag = ($tag['build'])($value);
-            $html = seojuice_replace_or_inject_tag($html, $tag['pattern'], $new_tag);
+            if (isset($tag['pattern'])) {
+                $html = seojuice_replace_or_inject_tag($html, $tag['pattern'], $new_tag);
+                continue;
+            }
+            $html = seojuice_replace_meta_tag($html, $tag['attr'], $tag['match'], $new_tag);
+            if ($tag['key'] === 'og_image') {
+                $html = seojuice_sync_image_companions($html, $value);
+            }
         }
     }
 
@@ -896,6 +1071,8 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
         $structured_data = json_decode($api_data['structured_data'], true);
         if ($structured_data && json_last_error() === JSON_ERROR_NONE) {
             $nodes = seojuice_normalize_schema_nodes($structured_data);
+            // Tagged scripts are ours: replace, never append.
+            $html = seojuice_strip_own_schema($html);
             $present_types = seojuice_existing_schema_types($html);
             $missing_nodes = seojuice_filter_missing_schema_nodes($nodes, $present_types);
 
@@ -905,7 +1082,7 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
                 // would otherwise break out of this <script> block — stored
                 // XSS on every SSR render. JSON_UNESCAPED_SLASHES alone does
                 // NOT protect against that.
-                $new_schema = '<script type="application/ld+json">' .
+                $new_schema = '<script type="application/ld+json" data-seojuice="schema">' .
                              wp_json_encode($missing_nodes, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) .
                              '</script>';
                 $html = preg_replace('/<\/head>/i', $new_schema . "\n</head>", $html, 1);
@@ -2043,6 +2220,145 @@ function seojuice_active_seo_title_keys() {
     return $keys;
 }
 
+// Which SEO plugin is active, as the server's value set: rank_math|yoast|seopress|aioseo|none.
+function seojuice_detected_seo_plugin() {
+    if (class_exists('RankMath')) { return 'rank_math'; }
+    if (defined('WPSEO_VERSION')) { return 'yoast'; }
+    if (defined('SEOPRESS_VERSION')) { return 'seopress'; }
+    if (defined('AIOSEO_VERSION') || function_exists('aioseo')) { return 'aioseo'; }
+    return 'none';
+}
+
+// SEOJuice is the SEO plugin when none is active (or AIOSEO, whose storage we do not write).
+const SEOJUICE_OWN_META_KEYS = array(
+    'meta_description' => '_seojuice_meta_description',
+    'og_title'         => '_seojuice_og_title',
+    'og_description'   => '_seojuice_og_description',
+    'og_image'         => '_seojuice_og_image',
+);
+
+function seojuice_own_meta_active(): bool {
+    return !in_array(seojuice_detected_seo_plugin(), array('rank_math', 'yoast', 'seopress'), true);
+}
+
+// Meta description and OG post-meta key of the one active SEO plugin, else our own key.
+function seojuice_active_seo_meta_keys(string $field): array {
+    $map = array(
+        'rank_math' => array(
+            'meta_description' => 'rank_math_description',
+            'og_title'         => 'rank_math_facebook_title',
+            'og_description'   => 'rank_math_facebook_description',
+            'og_image'         => 'rank_math_facebook_image',
+        ),
+        'yoast' => array(
+            'meta_description' => '_yoast_wpseo_metadesc',
+            'og_title'         => '_yoast_wpseo_opengraph-title',
+            'og_description'   => '_yoast_wpseo_opengraph-description',
+            'og_image'         => '_yoast_wpseo_opengraph-image',
+        ),
+        'seopress' => array(
+            'meta_description' => '_seopress_titles_desc',
+            'og_title'         => '_seopress_social_fb_title',
+            'og_description'   => '_seopress_social_fb_desc',
+            'og_image'         => '_seopress_social_fb_img',
+            'twitter_image'    => '_seopress_social_twitter_img',
+        ),
+    );
+    $key = $map[seojuice_detected_seo_plugin()][$field] ?? SEOJUICE_OWN_META_KEYS[$field] ?? null;
+    return $key === null ? array() : array($key);
+}
+
+// Rank Math 1.0.281 renders og:image from `rank_math_facebook_image_id` (OpenGraph\Image::set_image_post_meta,
+// includes/opengraph/class-image.php:403-411) and the featured image; the URL key is not read. Its
+// `rank_math/opengraph/{facebook,twitter}/image` filter (class-image.php:222-226) replaces the image URL
+// and drops the old width/height metadata. Our URL key wins unless it is the URL of the attachment
+// Rank Math already points at (a pair the site owner set).
+function seojuice_rank_math_image_filter($url) {
+    if (seojuice_detected_seo_plugin() !== 'rank_math' || is_admin() || is_feed() || !is_singular()) { return $url; }
+    $post_id = (int) get_queried_object_id();
+    if ($post_id <= 0) { return $url; }
+    $ours = (string) get_post_meta($post_id, 'rank_math_facebook_image', true);
+    if ($ours === '') { return $url; }
+    $att = (int) get_post_meta($post_id, 'rank_math_facebook_image_id', true);
+    if ($att > 0 && function_exists('wp_get_attachment_url') && wp_get_attachment_url($att) === $ours) { return $url; }
+    return $ours;
+}
+add_filter('rank_math/opengraph/facebook/image', 'seojuice_rank_math_image_filter', 20);
+add_filter('rank_math/opengraph/twitter/image', 'seojuice_rank_math_image_filter', 20);
+
+function seojuice_capture_keys_before(int $post_id, array $keys): array {
+    $before = array();
+    foreach ($keys as $k) {
+        $present = metadata_exists('post', $post_id, $k);
+        $before[$k] = array('present' => $present, 'value' => $present ? (string) get_post_meta($post_id, $k, true) : null);
+    }
+    return $before;
+}
+
+// Our own meta/OG values go into the head on singular views when no supported SEO plugin is
+// active. wp_head output is buffered so a tag the theme or AIOSEO already prints is replaced,
+// never repeated.
+function seojuice_own_head_values(): array {
+    if (is_admin() || is_feed() || !is_singular() || !seojuice_own_meta_active()) { return array(); }
+    $id = (int) get_queried_object_id();
+    if ($id <= 0) { return array(); }
+    $out = array();
+    foreach (SEOJUICE_OWN_META_KEYS as $field => $key) {
+        $v = (string) get_post_meta($id, $key, true);
+        if ($v !== '') { $out[$field] = $v; }
+    }
+    return $out;
+}
+
+function seojuice_render_own_meta(string $head, array $values): string {
+    $html = '<head>' . $head . '</head>';
+    if (isset($values['meta_description'])) {
+        $html = seojuice_replace_meta_tag($html, 'name', 'description', '<meta name="description" content="' . esc_attr($values['meta_description']) . '">');
+    }
+    foreach (array('og_title' => 'og:title', 'og_description' => 'og:description') as $field => $prop) {
+        if (isset($values[$field])) {
+            $html = seojuice_replace_meta_tag($html, 'property', $prop, '<meta property="' . $prop . '" content="' . esc_attr($values[$field]) . '">');
+        }
+    }
+    if (isset($values['og_image'])) {
+        $html = seojuice_replace_meta_tag($html, 'property', 'og:image', '<meta property="og:image" content="' . esc_url($values['og_image']) . '">');
+        $html = seojuice_sync_image_companions($html, $values['og_image']);
+    }
+    return substr($html, 6, -7);
+}
+
+function seojuice_own_head_start() {
+    if (!seojuice_own_head_values()) { return; }
+    ob_start();
+    $GLOBALS['seojuice_own_head_buffering'] = ob_get_level();
+}
+add_action('wp_head', 'seojuice_own_head_start', 0);
+
+function seojuice_own_head_end() {
+    if (empty($GLOBALS['seojuice_own_head_buffering'])) { return; }
+    $level = $GLOBALS['seojuice_own_head_buffering'];
+    unset($GLOBALS['seojuice_own_head_buffering']);
+    // Another wp_head callback left a buffer open on top of ours: closing the top one would
+    // process its output. Leave both; PHP flushes them unprocessed.
+    if (ob_get_level() !== $level) { return; }
+    $head = (string) ob_get_clean();
+    echo seojuice_render_own_meta($head, seojuice_own_head_values()); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- tag values escaped in seojuice_render_own_meta
+}
+add_action('wp_head', 'seojuice_own_head_end', 99999);
+
+function seojuice_read_active_seo_meta($post_id, string $field): string {
+    foreach (seojuice_active_seo_meta_keys($field) as $k) {
+        return (string) get_post_meta($post_id, $k, true);
+    }
+    return '';
+}
+
+function seojuice_write_meta_description($post_id, string $meta): void {
+    foreach (seojuice_active_seo_meta_keys('meta_description') as $k) {
+        seojuice_update_post_meta($post_id, $k, $meta);
+    }
+}
+
 function seojuice_read_seo_title($post_id) {
     if (seojuice_pin_capable() === 'core') {
         return (string) get_post_meta($post_id, SEOJUICE_OWN_TITLE_KEY, true);
@@ -2164,6 +2480,7 @@ function seojuice_rest_status($request) {
             'status' => 'ok',
             'version' => SEOJUICE_PLUGIN_VERSION,
             'capabilities' => seojuice_capabilities(),
+            'seo_plugin' => seojuice_detected_seo_plugin(),
         ), 200);
     } catch (Exception $e) {
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- REST API error logging
@@ -2353,10 +2670,7 @@ function seojuice_rest_publish_post($request) {
         }
         
         if (!empty($meta_description)) {
-            seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta_description);
-            seojuice_update_post_meta($post_id, '_aioseop_description', $meta_description);
-            seojuice_update_post_meta($post_id, 'rank_math_description', $meta_description);
-            seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta_description);
+            seojuice_write_meta_description($post_id, $meta_description);
         }
         
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Operational audit logging
@@ -2605,16 +2919,6 @@ function seojuice_rest_get_post($request) {
             $keywords = array();
         }
 
-        $og_title = get_post_meta($post_id, '_yoast_wpseo_opengraph-title', true)
-            ?: get_post_meta($post_id, 'rank_math_facebook_title', true)
-            ?: get_post_meta($post_id, '_seopress_social_fb_title', true);
-        $og_description = get_post_meta($post_id, '_yoast_wpseo_opengraph-description', true)
-            ?: get_post_meta($post_id, 'rank_math_facebook_description', true)
-            ?: get_post_meta($post_id, '_seopress_social_fb_desc', true);
-        $og_image = get_post_meta($post_id, '_yoast_wpseo_opengraph-image', true)
-            ?: get_post_meta($post_id, 'rank_math_facebook_image', true)
-            ?: get_post_meta($post_id, '_seopress_social_fb_img', true);
-
         return new WP_REST_Response(array(
             'id' => $post->ID,
             'title' => $post->post_title,
@@ -2626,12 +2930,10 @@ function seojuice_rest_get_post($request) {
             'published_date' => get_post_meta($post_id, '_seojuice_published_date', true),
             'keywords' => $keywords,
             'suggestion_id' => get_post_meta($post_id, '_seojuice_suggestion_id', true),
-            'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true)
-                ?: get_post_meta($post_id, 'rank_math_description', true)
-                ?: get_post_meta($post_id, '_seopress_analysis_target_kw_description', true),
-            'og_title' => $og_title ?: '',
-            'og_description' => $og_description ?: '',
-            'og_image' => $og_image ?: '',
+            'meta_description' => seojuice_read_active_seo_meta($post_id, 'meta_description'),
+            'og_title' => seojuice_read_active_seo_meta($post_id, 'og_title'),
+            'og_description' => seojuice_read_active_seo_meta($post_id, 'og_description'),
+            'og_image' => seojuice_read_active_seo_meta($post_id, 'og_image'),
         ), 200);
 
     } catch (Exception $e) {
@@ -2650,7 +2952,7 @@ function seojuice_backup_post(WP_Post $post) {
         'title' => $post->post_title,
         'content' => $post->post_content,
         'status' => $post->post_status,
-        'meta_description' => get_post_meta($post_id, '_yoast_wpseo_metadesc', true),
+        'meta_description' => seojuice_read_active_seo_meta($post_id, 'meta_description'),
         'keywords' => json_decode(get_post_meta($post_id, '_seojuice_keywords', true) ?: '[]', true),
         'backed_up_at' => gmdate('c'),
     );
@@ -2704,10 +3006,7 @@ function seojuice_rest_update_post($request) {
 
         if (isset($params['meta_description'])) {
             $meta = sanitize_text_field($params['meta_description']);
-            seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
-            seojuice_update_post_meta($post_id, '_aioseop_description', $meta);
-            seojuice_update_post_meta($post_id, 'rank_math_description', $meta);
-            seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta);
+            seojuice_write_meta_description($post_id, $meta);
         }
 
         if (isset($params['keywords']) && is_array($params['keywords'])) {
@@ -2799,6 +3098,7 @@ function seojuice_handle_connection(): void {
                 'wordpress_url' => $wordpress_url,
                 'api_key' => $api_key,
                 'wordpress_version' => $wordpress_version,
+                'seo_plugin' => seojuice_detected_seo_plugin(),
             )),
             'headers' => array(
                 'Content-Type' => 'application/json',
@@ -3958,20 +4258,17 @@ function seojuice_rest_apply_changes($request) {
         }
 
         if ($type === 'meta') {
-            $sj_before = seojuice_capture_meta_before($post_id);
             $wrote_meta = false;
             if (isset($payload['meta_description'])) {
                 $meta = sanitize_text_field($payload['meta_description']);
-                seojuice_update_post_meta($post_id, '_yoast_wpseo_metadesc', $meta);
-                seojuice_update_post_meta($post_id, '_aioseop_description', $meta);
-                seojuice_update_post_meta($post_id, 'rank_math_description', $meta);
-                seojuice_update_post_meta($post_id, '_seopress_titles_desc', $meta);
-                seojuice_record_meta_version($post_id, intval($cs_id), $sj_before, $meta, array(
-                    '_yoast_wpseo_metadesc' => $meta,
-                    '_aioseop_description'  => $meta,
-                    'rank_math_description' => $meta,
-                    '_seopress_titles_desc' => $meta,
-                ));
+                $keys = seojuice_active_seo_meta_keys('meta_description');
+                $before = seojuice_capture_keys_before($post_id, $keys);
+                $wrote_map = array();
+                foreach ($keys as $k) {
+                    seojuice_update_post_meta($post_id, $k, $meta);
+                    $wrote_map[$k] = $meta;
+                }
+                seojuice_record_meta_version($post_id, intval($cs_id), $before, $meta, $wrote_map);
                 $wrote_meta = true;
             }
             // Gate on an actual write, like the `og` branch below. Reporting
@@ -4042,18 +4339,15 @@ function seojuice_rest_apply_changes($request) {
                 $reasons[(string) $cs_id] = $res['reason'];
             }
         } elseif ($type === 'og') {
-            $map = array(
-                'og_title'       => array('_yoast_wpseo_opengraph-title', 'rank_math_facebook_title', '_seopress_social_fb_title'),
-                'og_description' => array('_yoast_wpseo_opengraph-description', 'rank_math_facebook_description', '_seopress_social_fb_desc'),
-                'og_image'       => array('_yoast_wpseo_opengraph-image', 'rank_math_facebook_image', '_seopress_social_fb_img'),
-            );
             $wrote_flag = false; $before = array(); $wrote_map = array();
-            foreach ($map as $field => $keys) {
+            foreach (array('og_title', 'og_description', 'og_image') as $field) {
                 if (!isset($payload[$field])) { continue; }
+                $keys = seojuice_active_seo_meta_keys($field);
                 $val = ($field === 'og_image') ? esc_url_raw($payload[$field]) : sanitize_text_field($payload[$field]);
+                // SEOPress prints its own twitter:image from a separate key; keep it in step.
+                if ($field === 'og_image') { $keys = array_merge($keys, seojuice_active_seo_meta_keys('twitter_image')); }
                 foreach ($keys as $k) {
-                    $before[$k] = array('present' => metadata_exists('post', $post_id, $k),
-                                        'value' => (string) get_post_meta($post_id, $k, true));
+                    $before += seojuice_capture_keys_before($post_id, array($k));
                     seojuice_update_post_meta($post_id, $k, $val);
                     $wrote_map[$k] = $val;
                 }

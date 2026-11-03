@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.9.0
+Stable tag: 2.10.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,10 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.10.0 =
+* Fixed: meta description and social sharing text are now saved to the SEO plugin you use, and only there. With no supported SEO plugin, SEOJuice stores and shows them itself, and rolling back removes them.
+* Fixed: replacing a meta tag now works whatever the order of its attributes, and never leaves a duplicate.
 
 = 2.9.0 =
 * New: approved page headings can be saved in WordPress, with their own confirmation. Your search title stays as it is.
@@ -323,6 +327,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.10.0 =
+Meta description and social text now go to your active SEO plugin, or to SEOJuice itself when you have none, and rolling back restores them. Meta tags are replaced instead of duplicated.
 
 = 2.9.0 =
 Approved page headings can now be saved in WordPress, and Roll back all puts a page back as it was before SEOJuice.

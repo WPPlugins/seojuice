@@ -243,27 +243,121 @@ if (typeof window.SEOJuice === 'undefined') {
           }
         },
 
+        // B2 — gap-fill dedup: mirrors transform.ts's replaceMetaTags contract
+        // (SDK-node). Our payload is normalized to a flat node list. We
+        // collect every `@type` already present in ANY existing ld+json
+        // script on the page — this includes the Yoast graph, since it's
+        // just a `script[type="application/ld+json"]` like any other — and
+        // only append the nodes whose `@type` is missing.
         processStructuredData(structuredDataString) {
           if (!structuredDataString) return;
           if (structuredDataString === 'null') return;
-  
-          const existingYoastScript = document.getElementById('yoast-schema-graph');
-          if (existingYoastScript) return;
-  
+
           try {
-            const jsonString = JSON.parse(structuredDataString);
-            const structuredData = JSON.parse(jsonString);
-  
-            const existingScripts = document.querySelectorAll('script[type="application/ld+json"]');
-            if (existingScripts.length > 0) {
-              return;
+            // Defensive single-or-double decode: the real /suggestions payload
+            // is single JSON-encoded, so the first parse already yields the
+            // object. Legacy callers may still send a double-encoded string
+            // (JSON string of a JSON string) — tolerate that too by parsing
+            // again only if the first parse still yields a string. Mirrors
+            // the Worker's and transform.ts's decode.
+            let structuredData = JSON.parse(structuredDataString);
+            if (typeof structuredData === 'string') {
+              structuredData = JSON.parse(structuredData);
             }
-  
+
+            // Normalize to a flat node list: an array is used as-is, a
+            // `{"@graph": [...]}` wrapper is unwrapped to its inner nodes
+            // (matches the WordPress plugin's seojuice_normalize_schema_nodes),
+            // otherwise a single node is wrapped.
+            let nodes;
+            if (Array.isArray(structuredData)) {
+              nodes = structuredData;
+            } else if (structuredData && typeof structuredData === 'object' && Array.isArray(structuredData['@graph'])) {
+              nodes = structuredData['@graph'];
+            } else {
+              nodes = [structuredData];
+            }
+
+            const collectTypes = (node, types) => {
+              if (Array.isArray(node)) {
+                node.forEach(item => collectTypes(item, types));
+                return;
+              }
+              if (!node || typeof node !== 'object') return;
+              if (Array.isArray(node['@graph'])) {
+                node['@graph'].forEach(item => collectTypes(item, types));
+              }
+              const t = node['@type'];
+              if (typeof t === 'string') {
+                types.add(t);
+              } else if (Array.isArray(t)) {
+                t.forEach(tt => { if (typeof tt === 'string') types.add(tt); });
+              }
+            };
+
+            const SCHEMA_COVERS = {
+              Article: [
+                'Article', 'BlogPosting', 'NewsArticle', 'TechArticle', 'ScholarlyArticle', 'Report'
+              ],
+              WebPage: [
+                'WebPage', 'CollectionPage', 'AboutPage', 'ContactPage', 'ItemPage', 'ProfilePage',
+                'FAQPage', 'QAPage', 'SearchResultsPage', 'CheckoutPage', 'MedicalWebPage',
+                'RealEstateListing'
+              ],
+              Organization: [
+                'Organization', 'Corporation', 'NGO', 'EducationalOrganization', 'School',
+                'CollegeOrUniversity', 'ElementarySchool', 'HighSchool', 'MiddleSchool', 'Preschool',
+                'GovernmentOrganization', 'NewsMediaOrganization', 'MedicalOrganization',
+                'ResearchOrganization', 'SportsOrganization', 'SportsTeam', 'PerformingGroup',
+                'OnlineBusiness', 'OnlineStore', 'Airline', 'Consortium', 'LibrarySystem', 'WorkersUnion',
+                'LocalBusiness', 'AccountingService', 'AutomotiveBusiness', 'AutoDealer', 'AutoRepair',
+                'Dentist', 'EmergencyService', 'EntertainmentBusiness', 'FinancialService',
+                'FoodEstablishment', 'Bakery', 'BarOrPub', 'CafeOrCoffeeShop', 'Restaurant',
+                'GovernmentOffice', 'HealthAndBeautyBusiness', 'BeautySalon', 'DaySpa', 'HairSalon',
+                'HomeAndConstructionBusiness', 'Electrician', 'GeneralContractor', 'Plumber', 'InternetCafe',
+                'LegalService', 'Attorney', 'Notary', 'LodgingBusiness', 'Hotel', 'Hostel', 'Motel',
+                'MedicalBusiness', 'Pharmacy', 'Physician', 'ProfessionalService', 'RealEstateAgent',
+                'RecyclingCenter', 'SelfStorage', 'ShoppingCenter', 'SportsActivityLocation', 'Store',
+                'TouristInformationCenter', 'TravelAgency', 'Person'
+              ],
+            };
+            // A proposed type is redundant when any covering type is already present.
+            const isTypeCovered = (proposed, present) => {
+              const covering = SCHEMA_COVERS[proposed] || [proposed];
+              return covering.some(t => present.has(t));
+            };
+
+            const nodeAlreadyPresent = (node, present) => {
+              if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+              const t = node['@type'];
+              if (typeof t === 'string') return isTypeCovered(t, present);
+              if (Array.isArray(t) && t.length > 0) {
+                return t.every(tt => typeof tt === 'string' && isTypeCovered(tt, present));
+              }
+              return false;
+            };
+
+            const present = new Set();
+            document.querySelectorAll('script[type="application/ld+json"]:not([data-seojuice])').forEach(el => {
+              try {
+                collectTypes(JSON.parse(el.textContent), present);
+              } catch (error) {
+                // skip an unparsable existing ld+json block, never abort gap-fill
+              }
+            });
+
+            // Tagged scripts are ours (e.g. injected server-side): replace, never append.
+            document.querySelectorAll('script[type="application/ld+json"][data-seojuice]').forEach(el => el.remove());
+
+            const missing = nodes.filter(node => !nodeAlreadyPresent(node, present));
+            if (missing.length === 0) return;
+
             const script = document.createElement('script');
             script.type = 'application/ld+json';
-            script.textContent = JSON.stringify(structuredData, null, 2);
+            script.setAttribute('data-seojuice', 'schema');
+            script.textContent = JSON.stringify(missing, null, 2);
             document.head.appendChild(script);
-  
+
           } catch (error) {
             this.showError('Failed to process structured data: ' + error.message);
           }
