@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.10.0
+Version: 2.11.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -43,7 +43,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.10.0';
+const SEOJUICE_PLUGIN_VERSION = '2.11.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -1314,6 +1314,7 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
         
         $keyword = $link['keyword'];
         $url = $link['url'];
+        $rt_id = (isset($link['id']) && is_scalar($link['id']) && preg_match('/^\d+\z/', (string) $link['id'])) ? (string) $link['id'] : '';
         $keyword_lower = mb_strtolower($keyword, 'UTF-8');
         
         if (in_array($keyword_lower, $replaced_keywords)) {
@@ -1335,7 +1336,7 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
         
         $processed_content = preg_replace_callback(
             '/<(p|li|span|div|td|blockquote|dd|figcaption)(\s[^>]*)?>([^<]+)</is',
-            function($matches) use ($pattern, $keyword, $url, $custom_class, &$replaced_keywords, $keyword_lower, &$keyword_replaced) {
+            function($matches) use ($pattern, $keyword, $url, $rt_id, $custom_class, &$replaced_keywords, $keyword_lower, &$keyword_replaced) {
                 $tag = $matches[1];
                 $attrs = $matches[2] ?? '';
                 $text = $matches[3];
@@ -1350,7 +1351,8 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
                         $classes .= ' ' . esc_attr($custom_class);
                     }
                     $class_attr = ' class="' . $classes . '"';
-                    $replacement = '<a href="' . esc_url($url) . '"' . $class_attr . '>' . esc_html($keyword) . '</a>';
+                    $rt_attr = $rt_id !== '' ? ' data-seojuice-rt="' . esc_attr($rt_id) . '"' : '';
+                    $replacement = '<a href="' . esc_url($url) . '"' . $class_attr . $rt_attr . '>' . esc_html($keyword) . '</a>';
                     
                     $text = preg_replace($pattern, $replacement, $text, 1);
                     $replaced_keywords[] = $keyword_lower;
@@ -1476,8 +1478,86 @@ function seojuice_add_ssr_flag(string $html, array $api_data = array()): string 
         'track_link_clicks' => !empty($api_data['track_link_clicks']),
     );
     $script = '<script>window.seojuiceSSR = true; window.seojuiceConfig = ' . wp_json_encode($config) . ';</script>';
-    $html = preg_replace('/<\/body>/i', $script . "\n</body>", $html, 1);
+    $script .= "\n<script>" . seojuice_highlight_script() . "</script>";
+    $html = preg_replace_callback('/<\/body>/i', function () use ($script) {
+        return $script . "\n</body>";
+    }, $html, 1);
     return $html;
+}
+
+// Static on purpose: same bytes with or without ?sj_highlight=, so cached pages never differ.
+function seojuice_highlight_script(): string {
+    return <<<'SJHL'
+(function () {
+  if (window.__sjHighlightInit) return;
+  window.__sjHighlightInit = true;
+  var id = null;
+  try { id = new URLSearchParams(window.location.search).get('sj_highlight'); } catch (e) { return; }
+  if (id === null || !/^\d+$/.test(id)) return;
+  var selector = '[data-seojuice-cs="' + id + '"],[data-seojuice-rt="' + id + '"],[data-seojuice-diff-id="' + id + '"]';
+  var target = null, banner = null, observer = null, timer = null, saved = null;
+  function dismiss() {
+    if (target && saved) { target.style.outline = saved.outline; target.style.outlineOffset = saved.offset; }
+    if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+    target = null; banner = null;
+    document.removeEventListener('click', dismiss, true);
+    document.removeEventListener('keydown', onKey, true);
+  }
+  function onKey(e) { if (e.key === 'Escape') dismiss(); }
+  function listen() {
+    document.addEventListener('click', dismiss, true);
+    document.addEventListener('keydown', onKey, true);
+  }
+  function stop() {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (timer) { clearTimeout(timer); timer = null; }
+  }
+  function found(el) {
+    stop();
+    target = el;
+    saved = { outline: el.style.outline, offset: el.style.outlineOffset };
+    el.style.outline = '3px solid #0051C3';
+    el.style.outlineOffset = '4px';
+    el.setAttribute('data-seojuice-highlighted', '');
+    var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+    listen();
+  }
+  function missing() {
+    stop();
+    banner = document.createElement('div');
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('data-seojuice-highlight-banner', '');
+    banner.style.cssText = 'display:flex;align-items:center;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;max-width:90vw;padding:10px 14px;background:#fff;color:#1c1917;border:1px solid #d6d3d1;border-radius:8px;font:14px/1.4 system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.08)';
+    var text = document.createElement('span');
+    text.textContent = "We couldn't find this change on the page. It may be cached — try again in a few minutes.";
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.setAttribute('data-seojuice-highlight-close', '');
+    close.textContent = '\u00d7';
+    close.style.cssText = 'margin-left:12px;padding:0 6px;border:0;background:transparent;color:#57534e;font:20px/1 system-ui,sans-serif;cursor:pointer';
+    close.addEventListener('click', dismiss);
+    banner.appendChild(text);
+    banner.appendChild(close);
+    document.body.appendChild(banner);
+    listen();
+  }
+  function check() {
+    var el = document.querySelector(selector);
+    if (el) found(el);
+  }
+  function start() {
+    check();
+    if (target) return;
+    observer = new MutationObserver(check);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    timer = setTimeout(function () { check(); if (!target) missing(); }, 6000);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+})();
+SJHL;
 }
 
 function seojuice_add_cache_compatibility(): void {

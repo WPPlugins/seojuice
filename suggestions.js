@@ -1,6 +1,75 @@
 // SEOJuice Suggestions Script
 // Read more at https://seojuice.io/
 // This script fetches SEO suggestions from SEOJuice and applies them to the page.
+(function () {
+  if (window.__sjHighlightInit) return;
+  window.__sjHighlightInit = true;
+  var id = null;
+  try { id = new URLSearchParams(window.location.search).get('sj_highlight'); } catch (e) { return; }
+  if (id === null || !/^\d+$/.test(id)) return;
+  var selector = '[data-seojuice-cs="' + id + '"],[data-seojuice-rt="' + id + '"],[data-seojuice-diff-id="' + id + '"]';
+  var target = null, banner = null, observer = null, timer = null, saved = null;
+  function dismiss() {
+    if (target && saved) { target.style.outline = saved.outline; target.style.outlineOffset = saved.offset; }
+    if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+    target = null; banner = null;
+    document.removeEventListener('click', dismiss, true);
+    document.removeEventListener('keydown', onKey, true);
+  }
+  function onKey(e) { if (e.key === 'Escape') dismiss(); }
+  function listen() {
+    document.addEventListener('click', dismiss, true);
+    document.addEventListener('keydown', onKey, true);
+  }
+  function stop() {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (timer) { clearTimeout(timer); timer = null; }
+  }
+  function found(el) {
+    stop();
+    target = el;
+    saved = { outline: el.style.outline, offset: el.style.outlineOffset };
+    el.style.outline = '3px solid #0051C3';
+    el.style.outlineOffset = '4px';
+    el.setAttribute('data-seojuice-highlighted', '');
+    var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+    listen();
+  }
+  function missing() {
+    stop();
+    banner = document.createElement('div');
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('data-seojuice-highlight-banner', '');
+    banner.style.cssText = 'display:flex;align-items:center;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;max-width:90vw;padding:10px 14px;background:#fff;color:#1c1917;border:1px solid #d6d3d1;border-radius:8px;font:14px/1.4 system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.08)';
+    var text = document.createElement('span');
+    text.textContent = "We couldn't find this change on the page. It may be cached — try again in a few minutes.";
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.setAttribute('data-seojuice-highlight-close', '');
+    close.textContent = '\u00d7';
+    close.style.cssText = 'margin-left:12px;padding:0 6px;border:0;background:transparent;color:#57534e;font:20px/1 system-ui,sans-serif;cursor:pointer';
+    close.addEventListener('click', dismiss);
+    banner.appendChild(text);
+    banner.appendChild(close);
+    document.body.appendChild(banner);
+    listen();
+  }
+  function check() {
+    var el = document.querySelector(selector);
+    if (el) found(el);
+  }
+  function start() {
+    check();
+    if (target) return;
+    observer = new MutationObserver(check);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    timer = setTimeout(function () { check(); if (!target) missing(); }, 6000);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+})();
 if (typeof window.SEOJuice === 'undefined') {
     const SEOJuice = {
         init() {
@@ -106,6 +175,7 @@ if (typeof window.SEOJuice === 'undefined') {
             'kw=.*?',
             'kwid=.*?',
             'glcid=.*?',
+            'sj_highlight=.*?',
           ];
   
           // Regex pattern with all parameters to NOT send them to SEOJuice
@@ -373,6 +443,7 @@ if (typeof window.SEOJuice === 'undefined') {
             el.href = link.url;
             el.innerText = link.keyword;
             el.className = 'seojuice-link';
+            if (link.id != null && /^\d+$/.test(String(link.id))) el.setAttribute('data-seojuice-rt', String(link.id));
             if (custom_link_class) {
               el.className += ' ' + custom_link_class;
             }

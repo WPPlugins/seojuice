@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.10.0
+Stable tag: 2.11.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,9 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.11.0 =
+* New: Open page on the Changes screen jumps to the change on your page and outlines it.
 
 = 2.10.0 =
 * Fixed: meta description and social sharing text are now saved to the SEO plugin you use, and only there. With no supported SEO plugin, SEOJuice stores and shows them itself, and rolling back removes them.
@@ -327,6 +330,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.11.0 =
+Open page on the Changes screen now scrolls to the change on your page and outlines it.
 
 = 2.10.0 =
 Meta description and social text now go to your active SEO plugin, or to SEOJuice itself when you have none, and rolling back restores them. Meta tags are replaced instead of duplicated.
