@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.11.0
+Stable tag: 2.11.1
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,9 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.11.1 =
+* Fixed: Images served through the Next.js image optimizer (/_next/image) each get their own alt text.
 
 = 2.11.0 =
 * New: Open page on the Changes screen jumps to the change on your page and outlines it.
@@ -330,6 +333,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.11.1 =
+Images served through the Next.js image optimizer (/_next/image) each get their own alt text.
 
 = 2.11.0 =
 Open page on the Changes screen now scrolls to the change on your page and outlines it.

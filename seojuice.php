@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.11.0
+Version: 2.11.1
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -43,7 +43,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.11.0';
+const SEOJUICE_PLUGIN_VERSION = '2.11.1';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -1199,7 +1199,7 @@ function seojuice_img_decode_uri(string $path): string {
 
 // Match key shared with the worker: resolve against payload base, then the request URL,
 // then fall back to the raw string. data:/blob: candidates never match.
-function seojuice_img_match_key(string $candidate, ?string $base, ?string $request_url = null): ?string {
+function seojuice_img_match_key(string $candidate, ?string $base, ?string $request_url = null, bool $unwrapped = false): ?string {
     if ($candidate === '' || preg_match('/^(data|blob):/i', $candidate)) {
         return null;
     }
@@ -1209,6 +1209,13 @@ function seojuice_img_match_key(string $candidate, ?string $base, ?string $reque
     }
     if ($parts === null) {
         return seojuice_normalize_image_url($candidate);
+    }
+    // Next.js optimizer: the image is the `url` param, not the endpoint. Unwrap once.
+    if (!$unwrapped && $parts[2] === '/_next/image') {
+        parse_str((string) parse_url($candidate, PHP_URL_QUERY), $query);
+        if (isset($query['url']) && is_string($query['url']) && $query['url'] !== '') {
+            return seojuice_img_match_key($query['url'], $parts[0] . '://' . $parts[1] . $parts[2], null, true);
+        }
     }
     return seojuice_normalize_image_url($parts[0] . '://' . $parts[1] . seojuice_img_decode_uri($parts[2]));
 }
