@@ -907,18 +907,32 @@ function seojuice_collect_footprint(): array {
     $options_present = array();
     foreach ($option_keys as $o) { if (get_option($o, null) !== null) { $options_present[] = $o; } }
 
-    $posts = get_posts(array(
-        'post_type' => 'any', 'post_status' => 'any', 'posts_per_page' => -1,
-        'fields' => 'ids',
-        'meta_query' => array('relation' => 'OR',
-            array('key' => '_seojuice_published', 'compare' => 'EXISTS'),
-            array('key' => '_seojuice_history', 'compare' => 'EXISTS'),
-            array('key' => '_seojuice_persisted', 'compare' => 'EXISTS'),
-            array('key' => '_seojuice_alt_backups', 'compare' => 'EXISTS'),
-            array('key' => '_seojuice_attr_backups', 'compare' => 'EXISTS'),
-            array('key' => '_seojuice_url_backups', 'compare' => 'EXISTS'),
-        ),
-    ));
+    // Read in bounded pages: remove-all must see every post SEOJuice touched,
+    // but a single unbounded query can exhaust memory on a large site.
+    $posts = array();
+    $page_size = 200;
+    for ($paged = 1; $paged <= 500; $paged++) {
+        $page = get_posts(array(
+            'post_type' => 'any', 'post_status' => 'any',
+            'posts_per_page' => $page_size, 'paged' => $paged,
+            'orderby' => 'ID', 'order' => 'ASC',
+            'fields' => 'ids', 'no_found_rows' => true,
+            // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- authenticated footprint/remove-all only; EXISTS on the plugin's own meta keys, paged.
+            'meta_query' => array('relation' => 'OR',
+                array('key' => '_seojuice_published', 'compare' => 'EXISTS'),
+                array('key' => '_seojuice_history', 'compare' => 'EXISTS'),
+                array('key' => '_seojuice_persisted', 'compare' => 'EXISTS'),
+                array('key' => '_seojuice_alt_backups', 'compare' => 'EXISTS'),
+                array('key' => '_seojuice_attr_backups', 'compare' => 'EXISTS'),
+                array('key' => '_seojuice_url_backups', 'compare' => 'EXISTS'),
+            ),
+        ));
+        $new_ids = array_diff($page, $posts);
+        $posts = array_merge($posts, $new_ids);
+        if (count($page) < $page_size || empty($new_ids)) {
+            break;
+        }
+    }
 
     $out = array();
     foreach ($posts as $pid) {
@@ -1048,7 +1062,14 @@ function seojuice_remove_all_footprint(array $opts = array()): array {
         delete_option($o);
     }
     global $wpdb;
-    $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_seojuice_%' OR option_name LIKE '_transient_timeout_seojuice_%'");
+    // One bulk delete of the plugin's own transients on an explicit remove-all;
+    // there is no cached read to invalidate.
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- one-off cleanup of this plugin's own transients.
+    $wpdb->query($wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+        $wpdb->esc_like('_transient_seojuice_') . '%',
+        $wpdb->esc_like('_transient_timeout_seojuice_') . '%'
+    ));
 
     return array('posts_cleaned' => count($fp['posts']), 'options_deleted' => count($fp['options']), 'kept' => $kept, 'blocked' => $blocked);
 }

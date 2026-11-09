@@ -71,6 +71,17 @@
   else start();
 })();
 if (typeof window.SEOJuice === 'undefined') {
+    // Service data never becomes markup or a script URL on the customer's page:
+    // links accept only http(s) targets, classes only plain class tokens.
+    const safeHttpUrl = (value) => {
+      try {
+        const url = new URL(String(value), window.location.href);
+        return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+      } catch (e) {
+        return null;
+      }
+    };
+    const safeClassNames = (value) => (typeof value === 'string' && /^[A-Za-z0-9_\- ]{1,200}$/.test(value) ? value : '');
     const SEOJuice = {
         init() {
           if (window.loadedSeojuice) return;
@@ -438,14 +449,17 @@ if (typeof window.SEOJuice === 'undefined') {
   
           const contentOnlyTags = '.content, .article, .prose, .article-section, .content-area, .post-body, .post-content, .elementor-element, .elementor-widget-container, .elementor-widget-theme-post-content, .blog-post, .article-body, .spnc-post-content, .article-body, .articlebody, .wysiwyg-text, .entry-content, .detail-description, .product-description';
           const alreadyReplaced = new Set();
+          const extraClass = safeClassNames(custom_link_class);
           links.forEach(link => {
+            const href = safeHttpUrl(link.url);
+            if (!href) return;
             const el = document.createElement('a');
-            el.href = link.url;
+            el.href = href;
             el.innerText = link.keyword;
             el.className = 'seojuice-link';
             if (link.id != null && /^\d+$/.test(String(link.id))) el.setAttribute('data-seojuice-rt', String(link.id));
-            if (custom_link_class) {
-              el.className += ' ' + custom_link_class;
+            if (extraClass) {
+              el.className += ' ' + extraClass;
             }
   
             this.replaceText(document.body, link.keyword, el, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced);
@@ -689,10 +703,11 @@ if (typeof window.SEOJuice === 'undefined') {
             // Try to find the element using various selectors
             let targetElement = null;
   
-            // Parse the raw_tag to extract attributes
-            const tempDiv = document.createElement('div');
-            tempDiv.innerHTML = raw_tag;
-            const parsedElement = tempDiv.firstElementChild;
+            // Parse the raw_tag to extract attributes. DOMParser builds an
+            // inert document: nothing in it runs, and it is never attached.
+            const parsedElement = typeof raw_tag === 'string'
+              ? new DOMParser().parseFromString(raw_tag, 'text/html').body.firstElementChild
+              : null;
   
             if (parsedElement) {
               const tagName = parsedElement.tagName.toLowerCase();
@@ -835,7 +850,8 @@ if (typeof window.SEOJuice === 'undefined') {
                         span.textContent = a.textContent;
                         a.parentNode.replaceChild(span, a);
                     } else if (action === 'replace' && replacement_url) {
-                        a.setAttribute('href', replacement_url);
+                        const href = safeHttpUrl(replacement_url);
+                        if (href) a.setAttribute('href', href);
                     }
                 });
             });

@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.12.0
+Version: 2.13.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -42,7 +42,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.12.0';
+const SEOJUICE_PLUGIN_VERSION = '2.13.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -755,9 +755,9 @@ function seojuice_clear_url_cache(string $url): int {
 
 function seojuice_replace_or_inject_tag(string $html, string $find_pattern, string $new_tag): string {
     if (preg_match($find_pattern, $html)) {
-        return preg_replace($find_pattern, $new_tag, $html, 1);
+        return preg_replace_callback($find_pattern, static function () use ($new_tag) { return $new_tag; }, $html, 1);
     }
-    return preg_replace('/<\/head>/i', $new_tag . "\n</head>", $html, 1);
+    return preg_replace_callback('/<\/head>/i', static function () use ($new_tag) { return $new_tag . "\n</head>"; }, $html, 1);
 }
 
 /**
@@ -1051,7 +1051,9 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
 
     foreach ($meta_tags as $tag) {
         $value = $api_data[$tag['key']] ?? '';
-        if (!empty($value)) {
+        // A non-string service value must not reach a string-typed builder
+        // (TypeError on PHP 8 would break the page render).
+        if (is_string($value) && $value !== '') {
             $new_tag = ($tag['build'])($value);
             if (isset($tag['pattern'])) {
                 $html = seojuice_replace_or_inject_tag($html, $tag['pattern'], $new_tag);
@@ -1067,7 +1069,7 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
     // Structured data: gap-fill only — inject nodes whose @type the page
     // doesn't already ship (via theme/Yoast/etc), never duplicate one.
     if (isset($api_data['structured_data']) && !empty($api_data['structured_data']) && $api_data['structured_data'] !== 'null') {
-        $structured_data = json_decode($api_data['structured_data'], true);
+        $structured_data = is_string($api_data['structured_data']) ? json_decode($api_data['structured_data'], true) : null;
         if ($structured_data && json_last_error() === JSON_ERROR_NONE) {
             $nodes = seojuice_normalize_schema_nodes($structured_data);
             // Tagged scripts are ours: replace, never append.
@@ -1084,7 +1086,7 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
                 $new_schema = '<script type="application/ld+json" data-seojuice="schema">' .
                              wp_json_encode($missing_nodes, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) .
                              '</script>';
-                $html = preg_replace('/<\/head>/i', $new_schema . "\n</head>", $html, 1);
+                $html = preg_replace_callback('/<\/head>/i', static function () use ($new_schema) { return $new_schema . "\n</head>"; }, $html, 1);
             }
         }
     }
@@ -1210,7 +1212,7 @@ function seojuice_img_match_key(string $candidate, ?string $base, ?string $reque
         return seojuice_normalize_image_url($candidate);
     }
     // Next.js optimizer: the image is the `url` param, not the endpoint. Unwrap once.
-    if (!$unwrapped && $parts[2] === '/_next/image') {
+    if (!$unwrapped && in_array($parts[2], ['/_next/image', '/_next/image/'], true)) {
         parse_str((string) wp_parse_url($candidate, PHP_URL_QUERY), $query);
         if (isset($query['url']) && is_string($query['url']) && $query['url'] !== '') {
             return seojuice_img_match_key($query['url'], $parts[0] . '://' . $parts[1] . $parts[2], null, true);
@@ -1225,9 +1227,12 @@ function seojuice_transform_images(string $html, array $api_data): string {
     }
     
     $base = (isset($api_data['base']) && is_string($api_data['base']) && $api_data['base'] !== '') ? $api_data['base'] : null;
-    $request_url = (isset($_SERVER['HTTP_HOST'], $_SERVER['REQUEST_URI']))
-        ? ((function_exists('is_ssl') && is_ssl()) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI']
-        : null;
+    $request_url = null;
+    if (isset($_SERVER['HTTP_HOST'], $_SERVER['REQUEST_URI'])) {
+        $request_host = sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST']));
+        $request_uri = esc_url_raw(wp_unslash($_SERVER['REQUEST_URI']));
+        $request_url = ((function_exists('is_ssl') && is_ssl()) ? 'https://' : 'http://') . $request_host . $request_uri;
+    }
 
     $image_map = array();
     foreach ($api_data['images'] as $img) {
@@ -1274,7 +1279,7 @@ function seojuice_transform_images(string $html, array $api_data): string {
                         $alt_text = esc_attr($image_map[$normalized_src]);
                         
                         if (preg_match('/alt=["\'][^"\']*["\']/', $img_tag)) {
-                            $img_tag = preg_replace('/alt=["\'][^"\']*["\']/', 'alt="' . $alt_text . '"', $img_tag);
+                            $img_tag = preg_replace_callback('/alt=["\'][^"\']*["\']/', static function () use ($alt_text) { return 'alt="' . $alt_text . '"'; }, $img_tag);
                         } else {
                             $img_tag = str_replace('<img', '<img alt="' . $alt_text . '"', $img_tag);
                         }
@@ -1360,7 +1365,7 @@ function seojuice_inject_internal_links(string $html, array $api_data): string {
                     $rt_attr = $rt_id !== '' ? ' data-seojuice-rt="' . esc_attr($rt_id) . '"' : '';
                     $replacement = '<a href="' . esc_url($url) . '"' . $class_attr . $rt_attr . '>' . esc_html($keyword) . '</a>';
                     
-                    $text = preg_replace($pattern, $replacement, $text, 1);
+                    $text = preg_replace_callback($pattern, static function () use ($replacement) { return $replacement; }, $text, 1);
                     $replaced_keywords[] = $keyword_lower;
                     $keyword_replaced = true;
                 }
@@ -1483,7 +1488,7 @@ function seojuice_add_ssr_flag(string $html, array $api_data = array()): string 
         'track_page_views' => !empty($api_data['track_page_views']),
         'track_link_clicks' => !empty($api_data['track_link_clicks']),
     );
-    $script = '<script>window.seojuiceSSR = true; window.seojuiceConfig = ' . wp_json_encode($config) . ';</script>';
+    $script = '<script>window.seojuiceSSR = true; window.seojuiceConfig = ' . wp_json_encode($config, JSON_HEX_TAG | JSON_HEX_AMP) . ';</script>';
     $script .= "\n<script>" . seojuice_highlight_script() . "</script>";
     $html = preg_replace_callback('/<\/body>/i', function () use ($script) {
         return $script . "\n</body>";
@@ -2126,6 +2131,9 @@ function seojuice_register_rest_routes(): void {
         'methods' => 'POST',
         'callback' => 'seojuice_rest_revert_changes',
         'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
+        ),
     ));
 
     // C-2: targeted persisted-id lookup — lets the spine verify "did our write
@@ -2135,6 +2143,9 @@ function seojuice_register_rest_routes(): void {
         'methods' => 'GET',
         'callback' => 'seojuice_rest_get_persisted_ids',
         'permission_callback' => 'seojuice_rest_permission_check',
+        'args' => array(
+            'id' => array('validate_callback' => 'seojuice_validate_numeric_id'),
+        ),
     ));
 
     // C-1's compensating action for a `not_rendered` verdict: drop ids from the
@@ -2273,25 +2284,26 @@ function seojuice_rest_permission_check($request) {
         return new WP_Error('rest_missing_api_key', 'X-SEOJuice-API-Key header is required.', array('status' => 401));
     }
 
-    $rate_limit_key = 'seojuice_rest_rate_limit_' . md5($api_key);
-    $attempts = get_transient($rate_limit_key);
-
-    if ($attempts === false) {
-        $attempts = 0;
+    if (hash_equals((string) $stored_key, (string) $api_key)) {
+        return true;
     }
+
+    // Failed attempts are counted per client address, not per supplied key:
+    // a caller-chosen bucket name would let every request create a new row.
+    // The correct key is checked first, so this limit can never lock it out.
+    $client_ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
+    if (!filter_var($client_ip, FILTER_VALIDATE_IP)) {
+        $client_ip = 'unknown';
+    }
+    $rate_limit_key = 'seojuice_rest_rate_limit_' . md5($client_ip);
+    $attempts = (int) get_transient($rate_limit_key);
 
     if ($attempts >= 50) {
         return new WP_Error('rest_rate_limit', 'Rate limit exceeded. Try again later.', array('status' => 429));
     }
 
-    $is_valid = hash_equals($stored_key, $api_key);
-
-    if (!$is_valid) {
-        set_transient($rate_limit_key, $attempts + 1, 3600);
-        return new WP_Error('rest_invalid_api_key', 'Invalid API key.', array('status' => 401));
-    }
-
-    return true;
+    set_transient($rate_limit_key, $attempts + 1, 3600);
+    return new WP_Error('rest_invalid_api_key', 'Invalid API key.', array('status' => 401));
 }
 
 // Advertised because the inline alt op (seojuice_apply_inline_alt) exists; an old plugin must not claim it.
@@ -2537,7 +2549,8 @@ function seojuice_title_meta_for_view($key) {
 function seojuice_filter_pre_document_title($title) {
     $v = seojuice_title_meta_for_view(SEOJUICE_OWN_TITLE_KEY);
     if ($v === '' || seojuice_pin_capable() !== 'core') { return $title; }
-    return $v;
+    // A non-empty pre_get_document_title result skips core's own escaping.
+    return esc_html($v);
 }
 add_filter('pre_get_document_title', 'seojuice_filter_pre_document_title', SEOJUICE_TITLE_PRIORITY);
 
@@ -2663,6 +2676,17 @@ function seojuice_rest_publish_post($request) {
         $suggestion_id = intval($params['seojuice_suggestion_id'] ?? 0);
         $website_id = intval($params['seojuice_website_id'] ?? 0);
 
+        // Every published post is stamped with the website it belongs to. A
+        // missing or zero id would stamp a post that every website can reach,
+        // and a body id that contradicts the header is not trusted.
+        $header_website_id = seojuice_request_website_id($request);
+        if ($website_id <= 0 || ($header_website_id > 0 && $header_website_id !== $website_id)) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'A valid seojuice_website_id is required',
+            ), 400);
+        }
+
         if (empty($title) || empty($content)) {
             return new WP_REST_Response(array(
                 'success' => false,
@@ -2703,7 +2727,9 @@ function seojuice_rest_publish_post($request) {
             $existing = get_posts(array(
                 'post_type' => 'post',
                 'post_status' => array('draft', 'pending', 'publish', 'private', 'future'),
+                // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- authenticated publish only; one-row dedup lookup.
                 'meta_key' => '_seojuice_suggestion_id',
+                // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- see above.
                 'meta_value' => $suggestion_id,
                 'numberposts' => 1,
                 'fields' => 'ids',
@@ -2788,32 +2814,34 @@ function seojuice_rest_get_posts($request) {
             $per_page = 100;
         }
         
-        // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key, WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- REST API, limited by per_page
+        // Tenant isolation: a request only sees its own website's posts (plus
+        // not-yet-stamped legacy posts), never another website's on a shared
+        // or multisite install. A request that names no website sees nothing.
+        $request_website_id = seojuice_request_website_id($request);
+        if ($request_website_id <= 0) {
+            return new WP_REST_Response(array(
+                'success' => false,
+                'message' => 'X-SEOJuice-Website-Id is required',
+            ), 400);
+        }
+
         $args = array(
             'post_type' => 'post',
             'posts_per_page' => $per_page,
-            'meta_key' => '_seojuice_published',
-            'meta_value' => true,
             'orderby' => 'date',
             'order' => 'DESC',
-        );
-
-        // Tenant isolation: a scoped request only sees its own website's posts
-        // (plus not-yet-stamped legacy posts), never another website's on a
-        // shared/multisite install.
-        $request_website_id = seojuice_request_website_id($request);
-        if ($request_website_id > 0) {
-            unset($args['meta_key'], $args['meta_value']);
-            $args['meta_query'] = array(
+            // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- authenticated REST call, bounded by per_page (max 100); the plugin's own posts only.
+            'meta_query' => array(
                 'relation' => 'AND',
                 array('key' => '_seojuice_published', 'value' => true),
                 array(
                     'relation' => 'OR',
                     array('key' => '_seojuice_website_id', 'value' => $request_website_id),
+                    array('key' => '_seojuice_website_id', 'value' => '0'),
                     array('key' => '_seojuice_website_id', 'compare' => 'NOT EXISTS'),
                 ),
-            );
-        }
+            ),
+        );
 
         $posts = get_posts($args);
         
@@ -2875,13 +2903,13 @@ function seojuice_request_website_id($request): int {
     return $raw !== null ? intval($raw) : 0;
 }
 
-// Tenant isolation, backward-compatible. A post is in scope unless BOTH the
-// request and the post carry a website id AND they differ. An unstamped post
-// (legacy / not yet delivered) or an unscoped request is allowed — the post is
-// stamped on its next apply, so isolation rolls in without breaking deliveries.
+// Tenant isolation. A request must name its website: an unscoped request
+// reaches no post. An unstamped post (legacy / not yet delivered, stamp absent
+// or 0) is in scope for the naming website and is stamped on its next apply;
+// a stamped post belongs only to its own website.
 function seojuice_post_in_website_scope(int $post_id, int $request_website_id): bool {
     if ($request_website_id <= 0) {
-        return true;
+        return false;
     }
     $post_website_id = intval(get_post_meta($post_id, '_seojuice_website_id', true));
     if ($post_website_id <= 0) {
@@ -3875,7 +3903,7 @@ function seojuice_insert_tagged_link(string $content, string $url, string $keywo
             continue;
         }
         if (preg_match($pattern, $seg['text'])) {
-            $segments[$i]['text'] = preg_replace($pattern, $anchor, $seg['text'], 1);
+            $segments[$i]['text'] = preg_replace_callback($pattern, static function () use ($anchor) { return $anchor; }, $seg['text'], 1);
             $out = '';
             foreach ($segments as $s) {
                 $out .= $s['text'];
@@ -4748,14 +4776,6 @@ function seojuice_rest_request_presents_credentials(): bool {
 
 function seojuice_rest_remove_all($request) {
     return new WP_REST_Response(array('success' => true, 'removed' => seojuice_remove_all_footprint()), 200);
-}
-
-function seojuice_restore_api_key(string $old_key): void {
-    if (!empty($old_key)) {
-        update_option('seojuice_api_key', $old_key);
-    } else {
-        delete_option('seojuice_api_key');
-    }
 }
 
 /**

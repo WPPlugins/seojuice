@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.12.0
+Stable tag: 2.13.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,14 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.13.0 =
+* Security: SEOJuice API requests must now name the website they are for, so one website's changes can never reach another website's posts on a shared install.
+* Security: suggestion data from the service is parsed without running any markup, and links accept only http and https addresses.
+* Security: stricter input checks on the REST API, safer handling of special characters in replacements, and rate limiting of failed API key attempts by client address.
+* Improved: large sites read their SEOJuice footprint in pages instead of one large query.
+* Fixed: Next.js optimizer images whose address ends in a slash now get their alt text.
+* Improved: code cleanup to follow WordPress coding standards.
 
 = 2.12.0 =
 * Security: fixed a REST API authentication issue. While you were logged in, a crafted link could make your browser send requests to your site without your consent.
@@ -340,6 +348,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.13.0 =
+Security hardening release. We recommend updating. No action needed.
 
 = 2.12.0 =
 Security release: fixes a REST API authentication issue and a related one in the delivery key endpoint. We recommend updating.
