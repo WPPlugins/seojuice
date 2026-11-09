@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.11.1
+Stable tag: 2.12.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,13 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.12.0 =
+* Security: fixed a REST API authentication issue. While you were logged in, a crafted link could make your browser send requests to your site without your consent.
+* Fixed: the delivery API key is no longer returned to a browser session WordPress has not verified. The one-click connect flow is unaffected.
+* Removed: an internal test-only endpoint that had been included in the released plugin by mistake.
+* Improved: the message shown when a change cannot be found on the page now explains that your site's cache may still be serving the old version.
+* Thanks to Enrico Marcolini, Claudio Marchesini and Dottor Marc for reporting the security issue.
 
 = 2.11.1 =
 * Fixed: Images served through the Next.js image optimizer (/_next/image) each get their own alt text.
@@ -333,6 +340,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.12.0 =
+Security release: fixes a REST API authentication issue and a related one in the delivery key endpoint. We recommend updating.
 
 = 2.11.1 =
 Images served through the Next.js image optimizer (/_next/image) each get their own alt text.

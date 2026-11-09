@@ -43,7 +43,7 @@
     banner.setAttribute('data-seojuice-highlight-banner', '');
     banner.style.cssText = 'display:flex;align-items:center;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;max-width:90vw;padding:10px 14px;background:#fff;color:#1c1917;border:1px solid #d6d3d1;border-radius:8px;font:14px/1.4 system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.08)';
     var text = document.createElement('span');
-    text.textContent = "We couldn't find this change on the page. It may be cached — try again in a few minutes.";
+    text.textContent = "We couldn't find this change on the page. Your site's cache may still show the old version.";
     var close = document.createElement('button');
     close.type = 'button';
     close.setAttribute('aria-label', 'Dismiss');

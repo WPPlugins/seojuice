@@ -3,11 +3,10 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.11.1
+Version: 2.12.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
-Tested up to: 7.1
 Requires PHP: 7.4
 */
 
@@ -43,7 +42,7 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.11.1';
+const SEOJUICE_PLUGIN_VERSION = '2.12.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -1153,7 +1152,7 @@ function seojuice_img_remove_dot_segments(string $path): string {
 
 // Absolute scheme/host/path for $ref resolved against $base, or null when unresolvable.
 function seojuice_img_resolve(string $ref, ?string $base): ?array {
-    $r = parse_url($ref);
+    $r = wp_parse_url($ref);
     if ($r === false) { return null; }
     if (isset($r['scheme'])) {
         if (!isset($r['host'])) { return null; }
@@ -1161,12 +1160,12 @@ function seojuice_img_resolve(string $ref, ?string $base): ?array {
         return array(strtolower($r['scheme']), seojuice_img_host_port($r, strtolower($r['scheme'])), $path === '' ? '/' : $path);
     }
     if ($base === null || $base === '') { return null; }
-    $b = parse_url($base);
+    $b = wp_parse_url($base);
     if ($b === false || !isset($b['scheme'], $b['host'])) { return null; }
     $scheme = strtolower($b['scheme']);
     $host = seojuice_img_host_port($b, $scheme);
     if (strpos($ref, '//') === 0) {
-        $r2 = parse_url($scheme . ':' . $ref);
+        $r2 = wp_parse_url($scheme . ':' . $ref);
         if ($r2 === false || !isset($r2['host'])) { return null; }
         $host = seojuice_img_host_port($r2, $scheme);
         $path = isset($r2['path']) ? $r2['path'] : '/';
@@ -1212,7 +1211,7 @@ function seojuice_img_match_key(string $candidate, ?string $base, ?string $reque
     }
     // Next.js optimizer: the image is the `url` param, not the endpoint. Unwrap once.
     if (!$unwrapped && $parts[2] === '/_next/image') {
-        parse_str((string) parse_url($candidate, PHP_URL_QUERY), $query);
+        parse_str((string) wp_parse_url($candidate, PHP_URL_QUERY), $query);
         if (isset($query['url']) && is_string($query['url']) && $query['url'] !== '') {
             return seojuice_img_match_key($query['url'], $parts[0] . '://' . $parts[1] . $parts[2], null, true);
         }
@@ -1537,7 +1536,7 @@ function seojuice_highlight_script(): string {
     banner.setAttribute('data-seojuice-highlight-banner', '');
     banner.style.cssText = 'display:flex;align-items:center;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;max-width:90vw;padding:10px 14px;background:#fff;color:#1c1917;border:1px solid #d6d3d1;border-radius:8px;font:14px/1.4 system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.08)';
     var text = document.createElement('span');
-    text.textContent = "We couldn't find this change on the page. It may be cached — try again in a few minutes.";
+    text.textContent = "We couldn't find this change on the page. Your site's cache may still show the old version.";
     var close = document.createElement('button');
     close.type = 'button';
     close.setAttribute('aria-label', 'Dismiss');
@@ -2189,16 +2188,12 @@ function seojuice_register_rest_routes(): void {
         'callback' => 'seojuice_rest_provision',
         'permission_callback' => function () { return current_user_can('manage_options'); },
     ));
-
-    // E2E test helper: allows restoring the API key after /remove-all wipes it.
-    // Protected by WP admin nonce so it cannot be called from the public internet
-    // without a logged-in administrator session.
-    register_rest_route('seojuice/v1', '/e2e/restore-api-key', array(
-        'methods' => 'POST',
-        'callback' => 'seojuice_rest_e2e_restore_api_key',
-        'permission_callback' => function () { return current_user_can('manage_options'); },
-    ));
 }
+// E2E-only routes do NOT live in this plugin: they live in an mu-plugin that is
+// excluded from the release build (see compose/local/wordpress/mu-e2e-*.php).
+// Nothing test-only may be reachable on a real site — a route registered here
+// ships to every customer, and 2.11.1 and earlier shipped /e2e/restore-api-key
+// that way.
 add_action('rest_api_init', 'seojuice_register_rest_routes');
 
 // Returns the plugin's delivery API key (generating one on first call), marking the
@@ -2248,7 +2243,12 @@ add_filter('wp_kses_allowed_html', function ($tags, $context) {
     return $tags;
 }, 10, 2);
 
-add_filter('rest_authentication_errors', 'seojuice_allow_rest_access', 1);
+// Priority 999: run AFTER WordPress (rest_cookie_check_errors at 100) and after
+// third-party security plugins (Disable REST API uses 20), so our own routes
+// stay reachable under them. This filter never authenticates anybody: only
+// seojuice_rest_permission_check() (X-SEOJuice-API-Key) and WordPress' own
+// manage_options check may do that.
+add_filter('rest_authentication_errors', 'seojuice_allow_plugin_rest_routes', 999);
 
 function seojuice_rest_permission_check($request) {
     $api_key = $request->get_header('X-SEOJuice-API-Key');
@@ -4083,7 +4083,7 @@ function seojuice_commit_inline_alt(int $post_id, int $cs_id, string $url, strin
 // Comparison form of a heading: tags stripped, entities decoded, typographic
 // quotes/dashes folded to ASCII, whitespace collapsed.
 function seojuice_headline_norm($s): string {
-    $s = html_entity_decode(strip_tags((string) $s), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $s = html_entity_decode(wp_strip_all_tags((string) $s), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     $s = strtr($s, array(
         "\u{2018}" => "'", "\u{2019}" => "'", "\u{201B}" => "'", "\u{2032}" => "'",
         "\u{201C}" => '"', "\u{201D}" => '"', "\u{201E}" => '"', "\u{2033}" => '"',
@@ -4639,17 +4639,111 @@ function seojuice_rest_get_attachment_alt($request) {
     );
 }
 
-function seojuice_allow_rest_access($result) {
-    if ($result === true || is_wp_error($result)) {
+function seojuice_allow_plugin_rest_routes($result) {
+    // WHY THIS FILTER EXISTS ONLY TO *REMOVE* A BLOCK
+    // -----------------------------------------------
+    // Security plugins (Wordfence, Disable REST API, ...) switch the whole REST
+    // API off by returning a WP_Error here. That would take SEOJuice's own
+    // delivery routes down with it, and nothing in the plugin needs WordPress
+    // auth for them — so this filter lifts that block for our namespaces only.
+    // It never authenticates anybody.
+    //
+    // The previous version of this function was vulnerable. It returned `true`
+    // for any request whose raw URI merely CONTAINED one of our path fragments
+    // and ran first (priority 1). `true` tells WordPress "this request is
+    // authenticated", so WordPress skipped its own cookie-nonce check for the
+    // whole request: appending `&x=/wp-json/seojuice/v1/` to any other REST
+    // route forged that route in a logged-in administrator's browser. Never
+    // return a positive authentication result here, and never look at the raw
+    // URI — route identity comes from WordPress itself (see below).
+    //
+    // Every early return keeps the incoming value: this filter can only ever
+    // remove a blanket block, never introduce or upgrade one.
+    if (!is_wp_error($result) || !seojuice_is_blanket_rest_block($result) || !seojuice_is_own_rest_route()) {
         return $result;
     }
 
-    $request_uri = isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '';
-    if (strpos($request_uri, '/wp-json/seojuice/v1/') !== false || strpos($request_uri, '?rest_route=/seojuice/v1/') !== false) {
+    // Only unblock callers that present a credential this plugin or WordPress
+    // will actually validate. A cookie-authenticated request must never reach
+    // this point without WordPress having accepted its nonce: it would let a
+    // cross-site link read /provision's API key. See seojuice_rest_request_presents_credentials().
+    if (!seojuice_rest_request_presents_credentials()) {
+        return $result;
+    }
+
+    return null;
+}
+
+/**
+ * True only for a blanket "the REST API is switched off" error, i.e. one that
+ * does not carry a WordPress authentication failure of its own. Errors raised
+ * by WordPress authentication use the codes below and are always passed
+ * through untouched, so a bad or missing cookie nonce (rest_cookie_invalid_nonce)
+ * and a rejected Application Password keep protecting what they protected.
+ */
+function seojuice_is_blanket_rest_block(WP_Error $error): bool {
+    static $wp_auth_codes = array(
+        'rest_cookie_invalid_nonce',
+        'rest_application_password_failed',
+        'rest_application_password_not_matched',
+        'rest_application_password_ssl_required',
+        'rest_invalid_credentials',
+    );
+    foreach ($error->get_error_codes() as $code) {
+        if (in_array($code, $wp_auth_codes, true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * True when the request is routed to one of SEOJuice's own REST namespaces.
+ * Reads the route WordPress actually resolved (`$wp->query_vars['rest_route']`)
+ * — never the raw request URI, which the caller controls and which is what made
+ * the old check forgeable.
+ */
+function seojuice_is_own_rest_route(): bool {
+    global $wp;
+    $route = '';
+    if (isset($wp->query_vars['rest_route']) && is_string($wp->query_vars['rest_route'])) {
+        $route = $wp->query_vars['rest_route'];
+    }
+    $route = trim($route, '/');
+    if ($route === '') {
+        return false;
+    }
+    return strpos($route, 'seojuice/v1/') === 0;
+}
+
+/**
+ * True when the caller presents a credential that this plugin or WordPress will
+ * validate independently of the filter above: an Application Password (how the
+ * one-click connect flow calls GET /provision) or SEOJuice's own delivery key
+ * (always checked again by seojuice_rest_permission_check()).
+ *
+ * Deliberately NOT a cookie session: a cookie-authenticated request that
+ * WordPress has not nonce-checked must stay blocked here.
+ */
+function seojuice_rest_request_presents_credentials(): bool {
+    // Force WordPress to resolve the current user BEFORE reading the
+    // Application Password status. When another plugin has already returned a
+    // WP_Error, WordPress' own rest_cookie_check_errors() bails out before it
+    // ever calls is_user_logged_in(), so determine_current_user has not run yet
+    // and rest_get_authenticated_app_password() is still null. Without this,
+    // lifting the block would drop the Application-Password connect flow.
+    if (function_exists('wp_get_current_user')) {
+        wp_get_current_user();
+    }
+    if (function_exists('rest_get_authenticated_app_password') && rest_get_authenticated_app_password()) {
         return true;
     }
 
-    return $result;
+    $stored_key = get_option('seojuice_api_key');
+    $sent_key = isset($_SERVER['HTTP_X_SEOJUICE_API_KEY'])
+        ? sanitize_text_field(wp_unslash($_SERVER['HTTP_X_SEOJUICE_API_KEY']))
+        : '';
+    return !empty($stored_key) && !empty($sent_key) && hash_equals((string) $stored_key, $sent_key);
 }
 
 function seojuice_rest_remove_all($request) {
@@ -4663,31 +4757,6 @@ function seojuice_restore_api_key(string $old_key): void {
         delete_option('seojuice_api_key');
     }
 }
-
-function seojuice_rest_e2e_restore_api_key($request): WP_REST_Response {
-    $api_key = sanitize_text_field($request->get_param('api_key') ?? '');
-    if (empty($api_key)) {
-        return new WP_REST_Response(array('success' => false, 'message' => 'api_key required'), 400);
-    }
-    update_option('seojuice_api_key', $api_key);
-    update_option('seojuice_connected', true);
-
-    // Re-mark all published posts/pages that were touched by /remove-all as
-    // SEOJuice-owned so subsequent e2e tests can still call plugin endpoints.
-    // Only marks posts that already exist (idempotent — safe to call repeatedly).
-    $post_ids = $request->get_param('post_ids');
-    if (is_array($post_ids)) {
-        foreach ($post_ids as $pid) {
-            $pid = intval($pid);
-            if ($pid > 0) {
-                seojuice_update_post_meta($pid, '_seojuice_published', '1');
-            }
-        }
-    }
-
-    return new WP_REST_Response(array('success' => true), 200);
-}
-
 
 /**
  * Output a visible dofollow "Powered by SEOJuice" footer credit when the
