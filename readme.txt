@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.13.0
+Stable tag: 2.14.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,14 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.14.0 =
+* Added: a lookup endpoint that finds a published post by its slug across all public post types.
+* Added: the post read endpoint also returns the post's raw content.
+* Fixed: a text-matched content change now applies only to an element whose whole text matches, so other content in the same element is never replaced.
+* Improved: alt text and internal links follow the same rules as our other delivery channels.
+* Improved: the suggestions script loads async and skips pages inside embeds.
+* Fixed: no links inside templates, iframes or buttons; the plugin pauses API calls for 60 s when the service is switched off.
 
 = 2.13.0 =
 * Security: SEOJuice API requests must now name the website they are for, so one website's changes can never reach another website's posts on a shared install.

@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.13.0
+Version: 2.14.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -42,7 +42,13 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
-const SEOJUICE_PLUGIN_VERSION = '2.13.0';
+// Changelog 2.14.0: add GET /lookup?slug=&path= — finds the published post behind a
+// slug across every public post type (also types without a REST route) and tells an
+// archive slug (public term or author) from a missing post. Advertised as `lookup`.
+// Text-anchor diffs (empty location_dom) apply only to an element whose whole text
+// equals original_text (whitespace and case ignored), else they are not applied.
+// Advertised as `text_anchor`.
+const SEOJUICE_PLUGIN_VERSION = '2.14.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -253,7 +259,7 @@ function seojuice_enqueue_tracking_script(): void {
             plugin_dir_url(__FILE__) . 'suggestions.js',
             array(),
             SEOJUICE_PLUGIN_VERSION,
-            array('strategy' => 'defer')
+            array('strategy' => 'async')
         );
     } else {
         wp_enqueue_script(
@@ -261,7 +267,7 @@ function seojuice_enqueue_tracking_script(): void {
             'https://cdn.seojuice.io/suggestions.v1.js',
             array(),
             SEOJUICE_PLUGIN_VERSION,
-            array('strategy' => 'defer')
+            array('strategy' => 'async')
         );
     }
     
@@ -462,8 +468,17 @@ function seojuice_transform_html(string $html): string {
     }
     
     if (!$api_data) {
+        if (!$bypass_cache && seojuice_api_disabled_is_fresh($current_url)) {
+            if (!headers_sent()) { header('X-SEOJuice-Cache: MISS-NO-DATA'); }
+            return $html;
+        }
+
         $api_data = seojuice_fetch_api_data($current_url);
-        
+
+        if (is_array($api_data) && isset($api_data['errors']) && is_array($api_data['errors']) && in_array('disabled', $api_data['errors'], true)) {
+            seojuice_cache_api_disabled($current_url);
+        }
+
         if (!$api_data || !seojuice_validate_api_response($api_data)) {
             if (!headers_sent()) { header('X-SEOJuice-Cache: MISS-NO-DATA'); }
             return $html;
@@ -687,6 +702,30 @@ function seojuice_cache_api_data(string $url, array $data): void {
     set_transient($cache_key, $data, $cache_ttl);
 }
 
+// The operator's off switch: the API answers errors=["disabled"]. Remember it for
+// 60 s under its own key, as the expiry time and never as a payload, so the next
+// renders skip the API call. The key starts with seojuice_api_, so the clear-all
+// query and seojuice_clear_url_cache remove it too.
+function seojuice_api_disabled_key(string $url): string {
+    return 'seojuice_api_off_' . md5($url);
+}
+
+function seojuice_cache_api_disabled(string $url): void {
+    $key = seojuice_api_disabled_key($url);
+    $expires = time() + 60;
+    wp_cache_set($key, $expires, 'seojuice', 60);
+    set_transient($key, $expires, 60);
+}
+
+function seojuice_api_disabled_is_fresh(string $url): bool {
+    $key = seojuice_api_disabled_key($url);
+    $expires = wp_cache_get($key, 'seojuice');
+    if ($expires === false) {
+        $expires = get_transient($key);
+    }
+    return is_int($expires) && $expires > time();
+}
+
 function seojuice_clear_all_caches(): bool {
     global $wpdb;
     
@@ -746,18 +785,41 @@ function seojuice_clear_url_cache(string $url): int {
         $cache_key = 'seojuice_api_' . md5($variant);
         $object_hit = wp_cache_delete($cache_key, 'seojuice');
         $transient_hit = delete_transient($cache_key);
-        if ($object_hit || $transient_hit) {
+        $off_key = seojuice_api_disabled_key($variant);
+        $off_hit = wp_cache_delete($off_key, 'seojuice');
+        $off_transient_hit = delete_transient($off_key);
+        if ($object_hit || $transient_hit || $off_hit || $off_transient_hit) {
             $hits++;
         }
     }
     return $hits;
 }
 
+/**
+ * Insert $insert plus a newline before the first real </$name> (not inside a comment,
+ * script, style, title, textarea, noscript or template). Returns $html unchanged when
+ * the page has no real end tag. The closer match ends at the next ">" or the end of the
+ * page, so unfinished closers cannot make the scan quadratic.
+ */
+function seojuice_insert_before_end_tag(string $html, string $name, string $insert): string {
+    $scan = '/<!--(?:-?>|.*?(?:-->|$))|<(script|style|title|textarea|noscript|template)(?=[\s\/>]).*?(?:<\/\1(?=[\s\/>])[^>]*(?:>|$)|$)|<\/' . preg_quote($name, '/') . '\s*>/is';
+    $offset = 0;
+    while (preg_match($scan, $html, $hit, PREG_OFFSET_CAPTURE, $offset)) {
+        $start = $hit[0][1];
+        $len = strlen($hit[0][0]);
+        if (stripos($hit[0][0], '</' . $name) === 0 && !isset($hit[1])) {
+            return substr($html, 0, $start) . $insert . "\n</" . $name . '>' . substr($html, $start + $len);
+        }
+        $offset = $start + max($len, 1);
+    }
+    return $html;
+}
+
 function seojuice_replace_or_inject_tag(string $html, string $find_pattern, string $new_tag): string {
     if (preg_match($find_pattern, $html)) {
         return preg_replace_callback($find_pattern, static function () use ($new_tag) { return $new_tag; }, $html, 1);
     }
-    return preg_replace_callback('/<\/head>/i', static function () use ($new_tag) { return $new_tag . "\n</head>"; }, $html, 1);
+    return seojuice_insert_before_end_tag($html, 'head', $new_tag);
 }
 
 /**
@@ -1086,7 +1148,7 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
                 $new_schema = '<script type="application/ld+json" data-seojuice="schema">' .
                              wp_json_encode($missing_nodes, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) .
                              '</script>';
-                $html = preg_replace_callback('/<\/head>/i', static function () use ($new_schema) { return $new_schema . "\n</head>"; }, $html, 1);
+                $html = seojuice_insert_before_end_tag($html, 'head', $new_schema);
             }
         }
     }
@@ -1252,11 +1314,9 @@ function seojuice_transform_images(string $html, array $api_data): string {
         return $html;
     }
     
-    $html = preg_replace_callback(
-        '/<img([^>]+)>/i',
-        function($matches) use ($image_map, $base, $request_url) {
-            $img_tag = $matches[0];
-            $attributes = $matches[1];
+    $overwrite = isset($api_data['overwrite_existing_alt_text']) && $api_data['overwrite_existing_alt_text'] === true;
+
+    $rewrite_tag = function($img_tag, $attributes) use ($image_map, $base, $request_url, $overwrite) {
             
             $src = null;
             foreach (seojuice_img_candidates($attributes) as $candidate) {
@@ -1270,29 +1330,58 @@ function seojuice_transform_images(string $html, array $api_data): string {
             if ($src !== null) {
                 $normalized_src = $src;
                 if (isset($image_map[$normalized_src])) {
-                    $existing_alt = '';
-                    if (preg_match('/alt=["\']([^"\']*)["\']/', $img_tag, $alt_match)) {
-                        $existing_alt = $alt_match[1];
+                    $alt_pattern = '/(^|\s)alt\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i';
+                    $has_alt = preg_match($alt_pattern, $attributes, $alt_match) === 1;
+                    // An alt this pattern cannot read (no quotes): leave the image alone.
+                    if (!$has_alt && preg_match('/(?:^|\s)alt\s*=/i', $attributes)) {
+                        return $img_tag;
                     }
-                    
-                    if (empty($existing_alt) || mb_strlen($existing_alt) < 5) {
+                    $existing_alt = $has_alt ? (isset($alt_match[3]) ? $alt_match[3] : $alt_match[2]) : '';
+                    $trimmed_alt = preg_replace('/^\s+|\s+$/u', '', $existing_alt);
+                    if (!is_string($trimmed_alt)) {
+                        $trimmed_alt = trim($existing_alt);
+                    }
+
+                    if ($overwrite || mb_strlen($trimmed_alt, 'UTF-8') < 5) {
                         $alt_text = esc_attr($image_map[$normalized_src]);
-                        
-                        if (preg_match('/alt=["\'][^"\']*["\']/', $img_tag)) {
-                            $img_tag = preg_replace_callback('/alt=["\'][^"\']*["\']/', static function () use ($alt_text) { return 'alt="' . $alt_text . '"'; }, $img_tag);
+
+                        if ($has_alt) {
+                            $new_attributes = preg_replace_callback($alt_pattern, static function ($m) use ($alt_text) { return $m[1] . 'alt="' . $alt_text . '"'; }, $attributes, 1);
+                            if (is_string($new_attributes)) {
+                                $img_tag = substr($img_tag, 0, 4) . $new_attributes . '>';
+                            }
                         } else {
-                            $img_tag = str_replace('<img', '<img alt="' . $alt_text . '"', $img_tag);
+                            $img_tag = substr($img_tag, 0, 4) . ' alt="' . $alt_text . '"' . substr($img_tag, 4);
                         }
                     }
                 }
             }
             
             return $img_tag;
-        },
-        $html
-    );
-    
-    return $html;
+    };
+
+    // The end of a tag is found with the quote-aware helper: a ">" inside an
+    // attribute value (class="[&>img]:w-full") does not end the tag.
+    if (preg_match_all('/<img(?=[\s\/])/i', $html, $starts, PREG_OFFSET_CAPTURE) < 1) {
+        return $html;
+    }
+    $out = '';
+    $last = 0;
+    foreach ($starts[0] as $start) {
+        $pos = $start[1];
+        if ($pos < $last) {
+            continue;
+        }
+        $gt = seojuice_link_tag_end($html, $pos + 4);
+        if ($gt === -1) {
+            continue;
+        }
+        $img_tag = substr($html, $pos, $gt - $pos + 1);
+        $out .= substr($html, $last, $pos - $last) . $rewrite_tag($img_tag, substr($img_tag, 4, -1));
+        $last = $gt + 1;
+    }
+
+    return $out . substr($html, $last);
 }
 
 function seojuice_normalize_image_url(string $url): string {
@@ -1301,185 +1390,421 @@ function seojuice_normalize_image_url(string $url): string {
     return $url;
 }
 
+// Rulebook RB3/RB4 (docs/delivery-rulebook.md), the same design as the worker's
+// injectInternalLinks: one tokenizer pass with the stack of open elements, then
+// each keyword in payload order. Only the linked text is rewritten; every other
+// byte of the page stays as it was.
 function seojuice_inject_internal_links(string $html, array $api_data): string {
     if (!isset($api_data['suggestions']) || !is_array($api_data['suggestions']) || empty($api_data['suggestions'])) {
         return $html;
     }
-    
-    $content_area = seojuice_extract_content_area($html);
-    if (!$content_area) {
+
+    try {
+        return seojuice_link_keywords($html, $api_data);
+    } catch (\Throwable $e) {
         return $html;
     }
-    
-    $suggestions = $api_data['suggestions'];
+}
+
+function seojuice_link_keywords(string $html, array $api_data): string {
     $is_asian = isset($api_data['isAsian']) && $api_data['isAsian'];
-    $custom_class = isset($api_data['custom_link_class']) && !empty($api_data['custom_link_class']) ? $api_data['custom_link_class'] : '';
-    
+    $custom_class = isset($api_data['custom_link_class']) && is_string($api_data['custom_link_class']) ? $api_data['custom_link_class'] : '';
+    $content_only = !empty($api_data['insert_into_content_only']);
+
+    // CJK text has no spaces and short runs: the 20-character floor is not applied to it.
+    $floor = $is_asian ? 1 : 20;
+    $placed = array();
+    $runs = seojuice_link_text_runs($html, $content_only, $floor, $placed);
+    if (empty($runs)) {
+        return $html;
+    }
+
     $replaced_keywords = array();
-    $processed_content = $content_area['content'];
-    
-    foreach ($suggestions as $link) {
-        if (!is_array($link) || empty($link['keyword']) || empty($link['url'])) {
+    $edits = array();
+
+    foreach ($api_data['suggestions'] as $link) {
+        if (!is_array($link) || empty($link['keyword']) || empty($link['url']) || !is_string($link['keyword']) || !is_string($link['url'])) {
             continue;
         }
-        
+
         $keyword = $link['keyword'];
-        $url = $link['url'];
         $rt_id = (isset($link['id']) && is_scalar($link['id']) && preg_match('/^\d+\z/', (string) $link['id'])) ? (string) $link['id'] : '';
         $keyword_lower = mb_strtolower($keyword, 'UTF-8');
-        
-        if (in_array($keyword_lower, $replaced_keywords)) {
+        if (isset($replaced_keywords[$keyword_lower])) {
             continue;
         }
-        
+
+        $href = esc_url($link['url']);
+        if ($href === '' || isset($placed[$href])) {
+            continue;
+        }
+
+        $min_length = $is_asian ? 1 : max(20, 3 * mb_strlen($keyword, 'UTF-8'));
         $escaped_keyword = preg_quote($keyword, '/');
-        
         if ($is_asian) {
             $pattern = '/(?<=[\p{Han}\p{Hiragana}\p{Katakana}]|^)' . $escaped_keyword . '(?=[\p{Han}\p{Hiragana}\p{Katakana}\.\!\?\)\]\/]|$)/u';
         } else {
-            $pattern = '/(?<=^|\s|[\(\[\{<"\'\«\‹\„\"\'\|\/\-\:\'\'])' . 
-                      $escaped_keyword . 
-                      '(?=$|\s|[\)\]\}>\"\'\»\›\"\'\|\/\-\.\,\:\;\!\?\'\'])' . 
-                      '/i';
+            $pattern = '/(?<=^|\s|[(\[{<"\'«‹„|\/\-:])' . $escaped_keyword . '(?=$|\s|[)\]}>"\'»›|\/\-.,:;!?])/iu';
         }
-        
-        $keyword_replaced = false;
-        
-        $processed_content = preg_replace_callback(
-            '/<(p|li|span|div|td|blockquote|dd|figcaption)(\s[^>]*)?>([^<]+)</is',
-            function($matches) use ($pattern, $keyword, $url, $rt_id, $custom_class, &$replaced_keywords, $keyword_lower, &$keyword_replaced) {
-                $tag = $matches[1];
-                $attrs = $matches[2] ?? '';
-                $text = $matches[3];
-                
-                if ($keyword_replaced) {
-                    return $matches[0];
+        $context_words = (isset($link['context']) && is_string($link['context'])) ? array_flip(seojuice_link_fit_words($link['context'])) : array();
+
+        // The first eligible run with a match, and the run that best fits the
+        // context: most context-word occurrences, the first run on a tie.
+        $first = null;
+        $best = null;
+        $best_score = 0;
+        for ($r = 0, $run_count = count($runs); $r < $run_count; $r++) {
+            if ($runs[$r]['e'] - $runs[$r]['s'] < $min_length) {
+                continue;
+            }
+            if ($runs[$r]['text'] === null) {
+                seojuice_link_decode_run($html, $runs[$r]);
+            }
+            if ($runs[$r]['trimmed'] < $min_length || strpos($runs[$r]['lower'], $keyword_lower) === false) {
+                continue;
+            }
+            if (preg_match($pattern, $runs[$r]['text'], $m, PREG_OFFSET_CAPTURE) !== 1) {
+                continue;
+            }
+            $candidate = array($r, $m[0][1], strlen($m[0][0]));
+            if ($first === null) {
+                $first = $candidate;
+            }
+            if (empty($context_words)) {
+                break;
+            }
+            if ($runs[$r]['words'] === null) {
+                $runs[$r]['words'] = seojuice_link_fit_words($runs[$r]['text']);
+            }
+            $score = 0;
+            foreach ($runs[$r]['words'] as $word) {
+                if (isset($context_words[$word])) {
+                    $score++;
                 }
-                
-                if (preg_match($pattern, $text)) {
-                    $classes = 'seojuice-link';
-                    if ($custom_class) {
-                        $classes .= ' ' . esc_attr($custom_class);
-                    }
-                    $class_attr = ' class="' . $classes . '"';
-                    $rt_attr = $rt_id !== '' ? ' data-seojuice-rt="' . esc_attr($rt_id) . '"' : '';
-                    $replacement = '<a href="' . esc_url($url) . '"' . $class_attr . $rt_attr . '>' . esc_html($keyword) . '</a>';
-                    
-                    $text = preg_replace_callback($pattern, static function () use ($replacement) { return $replacement; }, $text, 1);
-                    $replaced_keywords[] = $keyword_lower;
-                    $keyword_replaced = true;
-                }
-                
-                return '<' . $tag . $attrs . '>' . $text . '<';
-            },
-            $processed_content
-        );
-        
-        if ($keyword_replaced) {
+            }
+            if ($score > $best_score) {
+                $best_score = $score;
+                $best = $candidate;
+            }
+        }
+        $chosen = $best_score >= 2 ? $best : $first;
+        if ($chosen === null) {
             continue;
         }
+
+        $run = $runs[$chosen[0]];
+        $start = seojuice_link_raw_offset($run, $chosen[1]);
+        $end = seojuice_link_raw_offset($run, $chosen[1] + $chosen[2]);
+        if ($start < $run['s'] || $end <= $start || $end > $run['e']) {
+            continue;
+        }
+
+        $classes = 'seojuice-link';
+        if ($custom_class !== '') {
+            $classes .= ' ' . esc_attr($custom_class);
+        }
+        $rt_attr = $rt_id !== '' ? ' data-seojuice-rt="' . esc_attr($rt_id) . '"' : '';
+        // The anchor text is the page's own text as written: its casing and its entities.
+        $edits[] = array($start, $end, '<a href="' . $href . '" class="' . $classes . '"' . $rt_attr . '>' . substr($html, $start, $end - $start) . '</a>');
+        $replaced_keywords[$keyword_lower] = true;
+
+        $pieces = array();
+        if ($start - $run['s'] >= $floor) {
+            $pieces[] = array('s' => $run['s'], 'e' => $start, 'text' => null, 'map' => null, 'trimmed' => 0, 'lower' => null, 'words' => null);
+        }
+        if ($run['e'] - $end >= $floor) {
+            $pieces[] = array('s' => $end, 'e' => $run['e'], 'text' => null, 'map' => null, 'trimmed' => 0, 'lower' => null, 'words' => null);
+        }
+        array_splice($runs, $chosen[0], 1, $pieces);
     }
-    
-    if ($processed_content === $content_area['content']) {
+
+    if (empty($edits)) {
         return $html;
     }
 
-    return substr_replace($html, $processed_content, $content_area['offset'], strlen($content_area['content']));
+    usort($edits, static function ($a, $b) {
+        return $a[0] - $b[0];
+    });
+    $out = '';
+    $last = 0;
+    foreach ($edits as $edit) {
+        $out .= substr($html, $last, $edit[0] - $last) . $edit[2];
+        $last = $edit[1];
+    }
+    return $out . substr($html, $last);
 }
 
-function seojuice_extract_content_area(string $html): ?array {
-    $content_selectors = array(
-        // === ELEMENTOR ===
-        '/<div[^>]*class="[^"]*\belementor-widget-theme-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\belementor-post__content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*data-elementor-type="wp-post"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\belementor-element[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === DIVI (Elegant Themes) ===
-        '/<div[^>]*class="[^"]*\bet_pb_post_content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bet_builder_inner_content[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === WPBAKERY (Visual Composer) ===
-        '/<div[^>]*class="[^"]*\bwpb_text_column[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bvc_column-inner[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === BEAVER BUILDER ===
-        '/<div[^>]*class="[^"]*\bfl-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bfl-builder-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === OXYGEN BUILDER ===
-        '/<div[^>]*class="[^"]*\boxy-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bct-section-inner-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === BRICKS BUILDER ===
-        '/<div[^>]*class="[^"]*\bbrxe-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bbricks-layout-inner[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === GUTENBERG / BLOCK EDITOR ===
-        '/<div[^>]*class="[^"]*\bwp-block-post-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bis-layout-constrained[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === THRIVE ARCHITECT ===
-        '/<div[^>]*class="[^"]*\btve_post_content[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bthrv_wrapper[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === BRIZY ===
-        '/<div[^>]*class="[^"]*\bbrz-root__container[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === BREAKDANCE ===
-        '/<div[^>]*class="[^"]*\bbde-entry-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === AVADA ===
-        '/<div[^>]*class="[^"]*\bfusion-fullwidth[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bpost-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === THEME.CO (X / Pro / Cornerstone) ===
-        '/<div[^>]*class="[^"]*\bx-main[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bcs-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === POPULAR THEMES ===
-        // Astra
-        '/<div[^>]*class="[^"]*\bast-entry-content[^"]*"[^>]*>(.*?)<\/div>/is',
-        // GeneratePress
-        '/<div[^>]*class="[^"]*\binside-article[^"]*"[^>]*>(.*?)<\/div>/is',
-        // Neve
-        '/<div[^>]*class="[^"]*\bnv-content-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
-        // Kadence
-        '/<div[^>]*class="[^"]*\bentry-content-wrap[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === GENERIC SEMANTIC HTML ===
-        '/<article[^>]*class="[^"]*\b(post|entry|content|article|hentry)[^"]*"[^>]*>(.*?)<\/article>/is',
-        '/<article[^>]*>(.*?)<\/article>/is',
-        '/<main[^>]*>(.*?)<\/main>/is',
-        '/<div[^>]*role="main"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*role="article"[^>]*>(.*?)<\/div>/is',
-        
-        // === SCHEMA.ORG MARKUP ===
-        '/<div[^>]*itemprop="articleBody"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*itemprop="text"[^>]*>(.*?)<\/div>/is',
-        
-        // === GENERIC CLASSES (catch-all, lower priority) ===
-        '/<div[^>]*class="[^"]*\b(entry-content|post-content|article-content|page-content|single-content)[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bsite-main[^"]*"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*class="[^"]*\bcontent-area[^"]*"[^>]*>(.*?)<\/div>/is',
-        
-        // === ID SELECTORS (common fallbacks) ===
-        '/<div[^>]*id="content"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*id="main-content"[^>]*>(.*?)<\/div>/is',
-        '/<div[^>]*id="primary"[^>]*>(.*?)<\/div>/is',        
-    );
-    
-    foreach ($content_selectors as $selector) {
-        if (preg_match($selector, $html, $matches, PREG_OFFSET_CAPTURE)) {
-            return array(
-                'content' => $matches[0][0],
-                'offset' => $matches[0][1],
-                'inner' => isset($matches[2]) ? $matches[2][0] : $matches[1][0],
-            );
+// Offset of the ">" that ends a tag, searched from $from; -1 when the tag never
+// ends. A ">" inside a quoted attribute value does not end the tag.
+function seojuice_link_tag_end(string $html, int $from): int {
+    $n = strlen($html);
+    $i = $from;
+    while ($i < $n) {
+        $i += strcspn($html, '>=', $i);
+        if ($i >= $n) {
+            return -1;
+        }
+        if ($html[$i] === '>') {
+            return $i;
+        }
+        $i++;
+        while ($i < $n && ord($html[$i]) <= 32) {
+            $i++;
+        }
+        if ($i < $n && ($html[$i] === '"' || $html[$i] === "'")) {
+            $close = strpos($html, $html[$i], $i + 1);
+            if ($close === false) {
+                $gt = strpos($html, '>', $i);
+                return $gt === false ? -1 : $gt;
+            }
+            $i = $close + 1;
         }
     }
+    return -1;
+}
 
-    return null;
+function seojuice_link_attr(string $tag_text, string $name): ?string {
+    if (preg_match('/(?:^|\s)' . $name . '\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i', $tag_text, $m) !== 1) {
+        return null;
+    }
+    return isset($m[2]) ? $m[2] : $m[1];
+}
+
+// Eligible text runs in document order, as byte offsets into $html. Void tags
+// and self-closing tags open nothing; an end tag closes its nearest open
+// element; the content of script, style, title and textarea is never text.
+// $placed collects the href of each a.seojuice-link already on the page.
+function seojuice_link_text_runs(string $html, bool $content_only, int $floor, array &$placed): array {
+    static $void_tags = array('area' => 1, 'base' => 1, 'br' => 1, 'col' => 1, 'embed' => 1, 'hr' => 1, 'img' => 1, 'input' => 1, 'link' => 1, 'meta' => 1, 'param' => 1, 'source' => 1, 'track' => 1, 'wbr' => 1);
+    static $raw_text_tags = array('script' => 1, 'style' => 1, 'title' => 1, 'textarea' => 1);
+    // Inert or not visible: no link at any depth inside these (the worker's LINK_INERT_TAGS).
+    static $inert_tags = array('template' => 1, 'noscript' => 1, 'iframe' => 1, 'option' => 1, 'select' => 1, 'button' => 1);
+    // A text run is not eligible when its parent or grandparent is one of these.
+    static $unwanted_tags = array('h1' => 1, 'h2' => 1, 'h3' => 1, 'h4' => 1, 'h5' => 1, 'a' => 1, 'canvas' => 1, 'table' => 1, 'img' => 1, 'figcaption' => 1, 'script' => 1, 'style' => 1, 'title' => 1);
+    // The snippet's content-area class list (loader.js, contentOnlyTags).
+    static $content_classes = array(
+        'content' => 1, 'article' => 1, 'prose' => 1, 'article-section' => 1, 'content-area' => 1, 'post-body' => 1, 'post-content' => 1,
+        'elementor-element' => 1, 'elementor-widget-container' => 1, 'elementor-widget-theme-post-content' => 1, 'blog-post' => 1,
+        'article-body' => 1, 'spnc-post-content' => 1, 'articlebody' => 1, 'wysiwyg-text' => 1, 'entry-content' => 1, 'detail-description' => 1,
+        'product-description' => 1,
+    );
+
+    $name_stop = '/>';
+    for ($c = 0; $c <= 32; $c++) {
+        $name_stop .= chr($c);
+    }
+
+    $runs = array();
+    // Frame: tag, unwanted, inside a link, inside the content area, inside inert content.
+    $stack = array();
+    $open = array();
+    $n = strlen($html);
+    $i = 0;
+    $text_start = 0;
+    $stray = false;
+    while ($i < $n) {
+        $lt = strpos($html, '<', $i);
+        if ($lt === false) {
+            break;
+        }
+        $c = $lt + 1 < $n ? $html[$lt + 1] : '';
+        // "</" plus a non-letter is a bogus comment: it ends at the next ">".
+        $bogus_end = $c === '/' && !($lt + 2 < $n && ctype_alpha($html[$lt + 2]));
+        if ($c === '!' || $c === '?' || $bogus_end) {
+            if (substr($html, $lt, 4) === '<!--') {
+                $end = strpos($html, '-->', $lt + 4);
+                $end = $end === false ? $n : $end + 3;
+            } else {
+                $end = $lt + 2 <= $n ? strpos($html, '>', $lt + 2) : false;
+                $end = $end === false ? $n : $end + 1;
+            }
+            if (!$stray && $lt - $text_start >= $floor && seojuice_link_run_allowed($stack, $content_only)) {
+                $runs[] = array('s' => $text_start, 'e' => $lt, 'text' => null, 'map' => null, 'trimmed' => 0, 'lower' => null, 'words' => null);
+            }
+            $i = $text_start = $end;
+            $stray = false;
+            continue;
+        }
+        $closing = $c === '/';
+        $name_start = $lt + ($closing ? 2 : 1);
+        $first = $name_start < $n ? (ord($html[$name_start]) | 32) : 0;
+        // A "<" that starts no tag is text.
+        if ($first < 97 || $first > 122) {
+            $stray = true;
+            $i = $lt + 1;
+            continue;
+        }
+        if (!$stray && $lt - $text_start >= $floor && seojuice_link_run_allowed($stack, $content_only)) {
+            $runs[] = array('s' => $text_start, 'e' => $lt, 'text' => null, 'map' => null, 'trimmed' => 0, 'lower' => null, 'words' => null);
+        }
+        $j = $name_start + 1;
+        $j += strcspn($html, $name_stop, $j);
+        $tag = strtolower(substr($html, $name_start, $j - $name_start));
+        $gt = seojuice_link_tag_end($html, $j);
+        $end = $gt === -1 ? $n : $gt + 1;
+        if ($closing) {
+            if (!empty($open[$tag])) {
+                do {
+                    $frame = array_pop($stack);
+                    $open[$frame[0]]--;
+                } while ($frame[0] !== $tag);
+            }
+        } elseif (isset($raw_text_tags[$tag])) {
+            $content_end = $n;
+            if ($end < $n && preg_match('/<\/' . $tag . '[\s>\/]/i', $html, $m, PREG_OFFSET_CAPTURE, $end) === 1) {
+                $content_end = $m[0][1];
+            }
+            $close_gt = $content_end < $n ? strpos($html, '>', $content_end) : false;
+            $end = $close_gt === false ? $n : $close_gt + 1;
+        } else {
+            // A browser ends an open link at the next link start tag, so an unclosed
+            // <a> does not make the rest of the page count as link text.
+            if ($tag === 'a' && !empty($open['a'])) {
+                do {
+                    $frame = array_pop($stack);
+                    $open[$frame[0]]--;
+                } while ($frame[0] !== 'a');
+            }
+            $depth = count($stack);
+            $in_link = $tag === 'a' || ($depth > 0 && $stack[$depth - 1][2]);
+            $in_content = $depth > 0 && $stack[$depth - 1][3];
+            if ($tag === 'a' || ($content_only && !$in_content)) {
+                $tag_text = substr($html, $lt, $end - $lt);
+                $classes = array();
+                if (stripos($tag_text, 'class') !== false) {
+                    $classes = preg_split('/\s+/', (string) seojuice_link_attr($tag_text, 'class'), -1, PREG_SPLIT_NO_EMPTY);
+                    if (!is_array($classes)) {
+                        $classes = array();
+                    }
+                }
+                if ($tag === 'a' && in_array('seojuice-link', $classes, true)) {
+                    $placed_href = seojuice_link_attr($tag_text, 'href');
+                    if ($placed_href !== null) {
+                        $placed[$placed_href] = true;
+                    }
+                }
+                if ($content_only) {
+                    foreach ($classes as $class) {
+                        if (isset($content_classes[$class])) {
+                            $in_content = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Browsers ignore the slash of <a ... />: the text after it is link text.
+            if (!isset($void_tags[$tag]) && ($tag === 'a' || $html[$end - 2] !== '/')) {
+                $in_inert = isset($inert_tags[$tag]) || ($depth > 0 && $stack[$depth - 1][4]);
+                $stack[] = array($tag, isset($unwanted_tags[$tag]), $in_link, $in_content, $in_inert);
+                $open[$tag] = (isset($open[$tag]) ? $open[$tag] : 0) + 1;
+            }
+        }
+        $i = $text_start = $end;
+        $stray = false;
+    }
+    if (!$stray && $n - $text_start >= $floor && seojuice_link_run_allowed($stack, $content_only)) {
+        $runs[] = array('s' => $text_start, 'e' => $n, 'text' => null, 'map' => null, 'trimmed' => 0, 'lower' => null, 'words' => null);
+    }
+    return $runs;
+}
+
+function seojuice_link_run_allowed(array $stack, bool $content_only): bool {
+    $depth = count($stack);
+    if ($depth > 0 && ($stack[$depth - 1][1] || $stack[$depth - 1][2] || $stack[$depth - 1][4])) {
+        return false;
+    }
+    if ($depth > 1 && $stack[$depth - 2][1]) {
+        return false;
+    }
+    if ($content_only && !($depth > 0 && $stack[$depth - 1][3])) {
+        return false;
+    }
+    return true;
+}
+
+// Fills the run's text, entities decoded. Each 'map' entry is one decoded
+// entity (decoded offset, raw offset, decoded length, raw length), so a match
+// maps back to the HTML as written. An entity outside the table stays as
+// written, so a keyword next to it finds no match.
+function seojuice_link_decode_run(string $html, array &$run): void {
+    static $entities = array(
+        'amp' => '&', 'lt' => '<', 'gt' => '>', 'quot' => '"', 'apos' => "'", 'nbsp' => "\u{00A0}",
+        'ndash' => "\u{2013}", 'mdash' => "\u{2014}", 'hellip' => "\u{2026}", 'lsquo' => "\u{2018}", 'rsquo' => "\u{2019}",
+        'ldquo' => "\u{201C}", 'rdquo' => "\u{201D}", 'laquo' => "\u{00AB}", 'raquo' => "\u{00BB}",
+        'copy' => "\u{00A9}", 'reg' => "\u{00AE}", 'trade' => "\u{2122}",
+    );
+
+    $raw = substr($html, $run['s'], $run['e'] - $run['s']);
+    $text = $raw;
+    if (strpos($raw, '&') !== false && preg_match_all('/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]{1,31}));/', $raw, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+        $map = array();
+        $decoded = '';
+        $last = 0;
+        foreach ($matches as $m) {
+            $ch = null;
+            if (isset($m[3]) && $m[3][1] >= 0) {
+                $ch = isset($entities[$m[3][0]]) ? $entities[$m[3][0]] : null;
+            } else {
+                $code = (isset($m[2]) && $m[2][1] >= 0) ? hexdec($m[2][0]) : (int) $m[1][0];
+                if ($code > 0 && $code <= 0x10FFFF && ($code < 0xD800 || $code > 0xDFFF)) {
+                    $ch = mb_chr($code, 'UTF-8');
+                    if (!is_string($ch) || $ch === '') {
+                        $ch = null;
+                    }
+                }
+            }
+            if ($ch === null) {
+                continue;
+            }
+            $decoded .= substr($raw, $last, $m[0][1] - $last);
+            $map[] = array(strlen($decoded), $m[0][1], strlen($ch), strlen($m[0][0]));
+            $decoded .= $ch;
+            $last = $m[0][1] + strlen($m[0][0]);
+        }
+        if ($last > 0) {
+            $text = $decoded . substr($raw, $last);
+            $run['map'] = $map;
+        }
+    }
+    $run['text'] = $text;
+    // Invalid UTF-8 gives null here: the run then stays below every length floor.
+    $trimmed = preg_replace('/^\s+|\s+$/u', '', $text);
+    $run['trimmed'] = is_string($trimmed) ? mb_strlen($trimmed, 'UTF-8') : 0;
+    $run['lower'] = mb_strtolower($text, 'UTF-8');
+}
+
+function seojuice_link_raw_offset(array $run, int $decoded_offset): int {
+    $shift = 0;
+    if ($run['map']) {
+        foreach ($run['map'] as $entity) {
+            if ($decoded_offset <= $entity[0]) {
+                break;
+            }
+            $shift += $entity[3] - $entity[2];
+        }
+    }
+    return $run['s'] + $decoded_offset + $shift;
+}
+
+// Lower-case word tokens of 4+ characters (letters and digits, NFKC).
+function seojuice_link_fit_words(string $text): array {
+    $text = mb_strtolower($text, 'UTF-8');
+    if (class_exists('Normalizer')) {
+        $normalized = \Normalizer::normalize($text, \Normalizer::FORM_KC);
+        if (is_string($normalized)) {
+            $text = $normalized;
+        }
+    }
+    if (!preg_match_all('/[\p{L}\p{N}]+/u', $text, $m)) {
+        return array();
+    }
+    $words = array();
+    foreach ($m[0] as $word) {
+        if (mb_strlen($word, 'UTF-8') >= 4) {
+            $words[] = $word;
+        }
+    }
+    return $words;
 }
 
 function seojuice_add_ssr_flag(string $html, array $api_data = array()): string {
@@ -1490,10 +1815,7 @@ function seojuice_add_ssr_flag(string $html, array $api_data = array()): string 
     );
     $script = '<script>window.seojuiceSSR = true; window.seojuiceConfig = ' . wp_json_encode($config, JSON_HEX_TAG | JSON_HEX_AMP) . ';</script>';
     $script .= "\n<script>" . seojuice_highlight_script() . "</script>";
-    $html = preg_replace_callback('/<\/body>/i', function () use ($script) {
-        return $script . "\n</body>";
-    }, $html, 1);
-    return $html;
+    return seojuice_insert_before_end_tag($html, 'body', $script);
 }
 
 // Static on purpose: same bytes with or without ?sj_highlight=, so cached pages never differ.
@@ -2073,6 +2395,12 @@ function seojuice_register_rest_routes(): void {
         'permission_callback' => 'seojuice_rest_permission_check',
     ));
 
+    register_rest_route('seojuice/v1', '/lookup', array(
+        'methods' => 'GET',
+        'callback' => 'seojuice_rest_lookup',
+        'permission_callback' => 'seojuice_rest_permission_check',
+    ));
+
     register_rest_route('seojuice/v1', '/cache/clear', array(
         'methods' => 'POST',
         'callback' => 'seojuice_rest_clear_cache',
@@ -2567,7 +2895,7 @@ function seojuice_filter_document_title_parts($parts) {
 add_filter('document_title_parts', 'seojuice_filter_document_title_parts', SEOJUICE_TITLE_PRIORITY);
 
 function seojuice_capabilities() {
-    $caps = array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear', 'apply_reasons', 'content_save_guard', 'seo_title', 'headline');
+    $caps = array('persistent_apply', 'footer_backlink', 'url_replace', 'cache_clear', 'apply_reasons', 'content_save_guard', 'seo_title', 'headline', 'lookup', 'text_anchor');
     if (SEOJUICE_CAP_ALT_INLINE) {
         $caps[] = 'alt_inline';
     }
@@ -2613,6 +2941,68 @@ function seojuice_rest_get_front_page($request) {
             'message' => 'Front page lookup failed',
         ), 500);
     }
+}
+
+function seojuice_lookup_path(string $url): string {
+    $path = wp_parse_url($url, PHP_URL_PATH);
+    return rtrim(is_string($path) ? $path : '', '/');
+}
+
+// Contract: 200 with {id, type, rest_base, link} for one post, or {reason} where
+// reason is ambiguous | not_found | not_a_post. A candidate whose permalink path
+// equals `path` wins; without a path match a single candidate is returned.
+function seojuice_rest_lookup($request) {
+    $slug = sanitize_title((string) $request->get_param('slug'));
+    $raw_path = $request->get_param('path');
+    $path = is_string($raw_path) ? rtrim(seojuice_lookup_path($raw_path), '/') : '';
+    if ($slug === '') {
+        return new WP_REST_Response(array('reason' => 'not_found'), 200);
+    }
+
+    $query = new WP_Query(array(
+        'name' => $slug,
+        'post_type' => array_values(get_post_types(array('public' => true))),
+        'post_status' => 'publish',
+        'posts_per_page' => 20,
+        'no_found_rows' => true,
+        'fields' => 'ids',
+        'ignore_sticky_posts' => true,
+    ));
+    $candidates = array();
+    foreach ((array) $query->posts as $post_id) {
+        $link = (string) get_permalink($post_id);
+        $candidates[] = array('id' => (int) $post_id, 'link' => $link, 'path' => seojuice_lookup_path($link));
+    }
+
+    $chosen = $candidates;
+    if ($path !== '' && count($candidates) > 1) {
+        $chosen = array_values(array_filter($candidates, function ($c) use ($path) {
+            return $c['path'] === $path;
+        }));
+    }
+    if (count($chosen) === 1) {
+        $type = get_post_type($chosen[0]['id']);
+        $type_object = get_post_type_object($type);
+        return new WP_REST_Response(array(
+            'id' => $chosen[0]['id'],
+            'type' => $type,
+            'rest_base' => ($type_object && !empty($type_object->show_in_rest)) ? ($type_object->rest_base ?: $type) : null,
+            'link' => $chosen[0]['link'],
+        ), 200);
+    }
+    if (count($chosen) > 1 || count($candidates) > 1) {
+        return new WP_REST_Response(array('reason' => 'ambiguous'), 200);
+    }
+
+    foreach (get_taxonomies(array('public' => true)) as $taxonomy) {
+        if (get_term_by('slug', $slug, $taxonomy)) {
+            return new WP_REST_Response(array('reason' => 'not_a_post'), 200);
+        }
+    }
+    if (get_user_by('slug', $slug)) {
+        return new WP_REST_Response(array('reason' => 'not_a_post'), 200);
+    }
+    return new WP_REST_Response(array('reason' => 'not_found'), 200);
 }
 
 function seojuice_rest_clear_cache($request) {
@@ -3017,6 +3407,17 @@ function seojuice_rest_drop_persisted($request) {
     return new WP_REST_Response(array('success' => true, 'dropped' => $ids), 200);
 }
 
+// Raw body only for what a visitor can read: the text-anchor check needs
+// published content, never private, protected or internal post types.
+function seojuice_post_content_raw($post) {
+    $public = get_post_types(array('public' => true));
+    if ($post->post_status !== 'publish' || !empty($post->post_password)
+        || !in_array($post->post_type ?? '', $public, true)) {
+        return null;
+    }
+    return (string) $post->post_content;
+}
+
 function seojuice_rest_get_post($request) {
     try {
         $post_id = intval($request->get_param('id'));
@@ -3049,6 +3450,7 @@ function seojuice_rest_get_post($request) {
             'og_title' => seojuice_read_active_seo_meta($post_id, 'og_title'),
             'og_description' => seojuice_read_active_seo_meta($post_id, 'og_description'),
             'og_image' => seojuice_read_active_seo_meta($post_id, 'og_image'),
+            'content_raw' => seojuice_post_content_raw($post),
         ), 200);
 
     } catch (Exception $e) {
@@ -3470,6 +3872,24 @@ function seojuice_apply_diffs(string $html, array $api_data): string {
 
 function seojuice_locate_diff_target(DOMDocument $dom, DOMElement $root, string $selector, string $original_text): ?DOMElement {
     $xpath = new DOMXPath($dom);
+    if ($selector === '' && $original_text !== '') {
+        // Text-anchor mode: accept only an element whose whole text equals the anchor.
+        $norm = static function (string $t): string {
+            return mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $t)), 'UTF-8');
+        };
+        $want = $norm($original_text);
+        $hits = array();
+        foreach ($xpath->query('.//*', $root) as $el) {
+            if (!($el instanceof DOMElement) || $el->hasAttribute('data-seojuice-cs')) { continue; }
+            if ($norm($el->textContent) !== $want) { continue; }
+            $inner = false;
+            foreach ($el->childNodes as $c) {
+                if ($c instanceof DOMElement && !$c->hasAttribute('data-seojuice-cs') && $norm($c->textContent) === $want) { $inner = true; break; }
+            }
+            if (!$inner) { $hits[] = $el; }
+        }
+        return count($hits) === 1 ? $hits[0] : null;
+    }
     $xp = seojuice_css_to_xpath($selector);
     if ($xp !== '') {
         $nodes = $xpath->query($xp, $root);

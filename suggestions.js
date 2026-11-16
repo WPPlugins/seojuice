@@ -1,6 +1,3 @@
-// SEOJuice Suggestions Script
-// Read more at https://seojuice.io/
-// This script fetches SEO suggestions from SEOJuice and applies them to the page.
 (function () {
   if (window.__sjHighlightInit) return;
   window.__sjHighlightInit = true;
@@ -70,7 +67,9 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
 })();
-if (typeof window.SEOJuice === 'undefined') {
+// A copy pasted into an HTML embed runs in an about:srcdoc frame: it has no page
+// of its own to change, and its request and page view would count the visit twice.
+if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.protocol)) {
     // Service data never becomes markup or a script URL on the customer's page:
     // links accept only http(s) targets, classes only plain class tokens.
     const safeHttpUrl = (value) => {
@@ -81,50 +80,40 @@ if (typeof window.SEOJuice === 'undefined') {
         return null;
       }
     };
+    // Text under these tags (as parent or grandparent) never receives a link.
+    const unwantedTags = ["H1", "H2", "H3", "H4", "H5", "A", "CANVAS", "TABLE", "IMG", "FIGCAPTION", "SCRIPT"];
+    // Read now: currentScript is null later and under eval. The own host is used
+    // only when this script itself came from it; any doubt means smart.
+    const ownBase = (() => {
+      try {
+        const src = document.currentScript && document.currentScript.src;
+        const host = window.__sjDataHost;
+        if (!src || typeof host !== 'string') return null;
+        const own = new URL(host);
+        return new URL(src).host === own.host ? own.origin : null;
+      } catch (e) {
+        return null;
+      }
+    })();
+    let ownFailed = false;
+    const answeredBy = new WeakMap();
+    const dataBase = () => (ownBase && !ownFailed ? ownBase : 'https://smart.seojuice.io');
     const safeClassNames = (value) => (typeof value === 'string' && /^[A-Za-z0-9_\- ]{1,200}$/.test(value) ? value : '');
     const SEOJuice = {
+        writtenAlts: new WeakMap(),
+        splitData: new Map(),
+        inflight: new Set(),
         init() {
           if (window.loadedSeojuice) return;
           
           window.loadedSeojuice = true;
+          this.counts = { asked: 0, applied: 0 };
+          this.rep = { on: Math.random() < 0.1, sent: false, err: 'none', src: 'smart', base: this.viewBase || 0 };
   
           const currentPageUrl = this.cleanUrl(window.location.href);
           this.fetchSuggestions(currentPageUrl);
         },
         
-        enableTrackingOnly() {
-          window.loadedSeojuice = true;
-          
-          fetch('https://smart.seojuice.io/suggestions?url=' + encodeURIComponent(this.cleanUrl(window.location.href)))
-            .then(response => response.json())
-            .then(data => {
-              this.track_page_views = data.track_page_views;
-              this.track_link_clicks = data.track_link_clicks;
-              
-              if (this.track_page_views !== false) {
-                this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
-              }
-              
-              if (this.track_link_clicks) {
-                this.setupLinkClickTracking();
-              }
-            })
-            .catch(error => {
-              console.warn('[SeoJuice] Tracking setup error:', error);
-            });
-        },
-        
-        setupLinkClickTracking() {
-          if (!this.track_link_clicks) return;
-          
-          document.addEventListener('click', (e) => {
-            const link = e.target.closest('a.seojuice-link');
-            if (link && link.href) {
-              this.linkClick(link.href, window.location.href);
-            }
-          });
-        },
-  
         cleanUrl(url) {
           // List of URL parameters to remove
           const parametersToRemove = [
@@ -172,6 +161,11 @@ if (typeof window.SEOJuice === 'undefined') {
             '.*?session.*?id=.*?',
             '.*?_session_id=.*?',
             'noscrubs_session_id=.*?',
+            // Needs its own entry: "phpsessid" does not contain the substring
+            // "session", so the generic catcher above misses it. PHP/WordPress
+            // sites that propagate the session in the URL would otherwise send
+            // a live session id to /suggestions.
+            'phpsessid=.*?',
             'tw_keywordid=.*?',
             'tw_placementid=.*?',
             '_gl=.*?',
@@ -186,6 +180,9 @@ if (typeof window.SEOJuice === 'undefined') {
             'kw=.*?',
             'kwid=.*?',
             'glcid=.*?',
+            // WordPress plugin editor preview ("view as visitor") link params.
+            '_wpnonce=.*?',
+            'seojuice_preview=.*?',
             'sj_highlight=.*?',
           ];
   
@@ -201,62 +198,352 @@ if (typeof window.SEOJuice === 'undefined') {
         },
   
         fetchSuggestions(url) {
-          fetch('https://smart.seojuice.io/suggestions?url=' + encodeURIComponent(url))
+          let answered = false;
+          this.inflight.add(url);
+          this.takeSuggestions(url)
+            .then((data) => {
+              answered = true;
+              this.inflight.delete(url);
+              if (this.rep && this.rep.src !== 'embedded') this.rep.src = answeredBy.get(data) || 'smart';
+              this.processSuggestions(data, url);
+            })
+            .catch((error) => {
+              this.inflight.delete(url);
+              this.showError(error);
+              this.sendReport(answered ? 'apply' : 'fetch');
+            });
+        },
+
+        // One report per sampled page view, at the end of the first full apply
+        // pass, or at pagehide when that pass never ended. Never throws.
+        sendReport(err) {
+          const rep = this.rep;
+          if (!rep || !rep.on || rep.sent) return;
+          rep.sent = true;
+          try {
+            const now = performance.now();
+            const nav = performance.getEntriesByType('navigation')[0];
+            const ready = Math.max((nav && nav.domContentLoadedEventEnd) || 0, rep.base);
+            const int = (n) => Math.min(600000, Math.max(0, Math.round(n) || 0));
+            const skips = this.skips || {};
+            const body = JSON.stringify({
+              v: String(window.__sjV || ''),
+              fw: this.detectFramework() || 'none',
+              src: rep.src,
+              t_nav: int(now - rep.base),
+              t_dom: int(now - ready),
+              err: rep.err !== 'none' ? rep.err : (err || 'none'),
+              skips: { rb1: int(skips.rb1), rb5: int(skips.rb5) },
+              asked: int(this.counts.asked),
+              applied: int(this.counts.applied),
+              url: window.location.origin + '/',
+            });
+            const url = dataBase() + '/snippet-report';
+            if (!(navigator.sendBeacon && navigator.sendBeacon(url, body))) {
+              fetch(url, { method: 'POST', body, keepalive: true, mode: 'no-cors' }).catch(() => {});
+            }
+          } catch (e) {}
+        },
+
+        requestSuggestions(url) {
+          const path = '/suggestions?url=' + encodeURIComponent(url);
+          const tag = (src) => (data) => {
+            if (data && typeof data === 'object') answeredBy.set(data, src);
+            return data;
+          };
+          const viaSmart = () => fetch('https://smart.seojuice.io' + path)
             .then(response => response.json())
-            .then(this.processSuggestions.bind(this))
-            .catch(this.showError);
+            .then(tag('smart'));
+          if (!ownBase || ownFailed) return viaSmart();
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 2000);
+          return fetch(ownBase + path, { redirect: 'error', signal: controller.signal })
+            .then(response => {
+              if (!response.ok) throw new Error('status ' + response.status);
+              return response.json();
+            })
+            .then(data => {
+              if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not an object');
+              return data;
+            })
+            .then(data => {
+              clearTimeout(timer);
+              return tag('own')(data);
+            }, () => {
+              clearTimeout(timer);
+              ownFailed = true;
+              return viaSmart();
+            });
+        },
+
+        // The first page's request starts when the script runs, in parallel
+        // with parsing and hydration, which init() waits for.
+        prefetchSuggestions(firstPage) {
+          if (window.loadedSeojuice || document.prerendering || document.visibilityState === 'prerender') return;
+          const url = this.cleanUrl(window.location.href);
+          const embedded = firstPage && this.readEmbed(url);
+          if (embedded) {
+            this.prefetched = { url, request: Promise.resolve(embedded), embedded: true };
+            return;
+          }
+          const request = this.requestSuggestions(url);
+          request.catch(() => {}); // fetchSuggestions reports the error
+          this.prefetched = { url, request };
+        },
+
+        // The worker's block: the payload for this page, fetched under 6 h ago.
+        readEmbed(url) {
+          try {
+            const e = window.__sjEmbed;
+            const ok = e && typeof e === 'object' && e.url === url
+              && typeof e.fetched_at === 'number' && isFinite(e.fetched_at)
+              && Date.now() / 1000 - e.fetched_at < 21600
+              && e.payload && typeof e.payload === 'object' && !Array.isArray(e.payload);
+            return ok ? e.payload : null;
+          } catch (err) {
+            return null;
+          }
+        },
+
+        // A prefetched answer serves only the URL it was asked for, once.
+        takeSuggestions(url) {
+          const prefetched = this.prefetched;
+          this.prefetched = null;
+          if (prefetched && prefetched.url === url) {
+            if (prefetched.embedded && this.rep) {
+              this.rep.src = 'embedded';
+              this.rep.on = true;
+            }
+            return prefetched.request;
+          }
+          return this.requestSuggestions(url);
         },
   
-        processSuggestions(data) {
-          const {
-            errors,
-            base,
-            isAsian,
-            insert_into_content_only,
-            suggestions,
-            images,
-            accessibility,
-            is_active,
-            custom_link_class,
-            structured_data,
-            og_title,
-            og_description,
-            og_url,
-            og_image,
-            meta_description,
-            meta_keywords,
-            title,
-            h1,
-            track_page_views,
-            track_link_clicks
-          } = data;
+        processSuggestions(data, url) {
+          // An answer for an earlier route is dropped, with no page view. A hash change is not a new route.
+          const now = this.cleanUrl(window.location.href);
+          if (now.split('#')[0] !== String(url).split('#')[0]) {
+            // A same-path change (a query) starts no new request by itself: ask once for the current URL.
+            const samePath = new URL(String(url), window.location.href).pathname === window.location.pathname;
+            const answered = this.current && this.current.url.split('#')[0] === now.split('#')[0];
+            if (samePath && !answered && window.loadedSeojuice && !this.inflight.has(now) && !(this.prefetched && this.prefetched.url === now) && this.reasked !== now) {
+              this.reasked = now;
+              this.fetchSuggestions(now);
+            }
+            return;
+          }
+          const { errors, is_active, track_page_views, track_link_clicks } = data;
 
           // Always attempt to record the page view first — tracking must not
           // depend on whether suggestions were available. trackPageView itself
           // skips a view only when both referrer and user agent are empty.
-          if (track_page_views !== false) {
+          // An editor's "view as visitor" preview is not a human view.
+          const isEditorPreview = new URLSearchParams(window.location.search).has('seojuice_preview');
+          if (track_page_views !== false && !isEditorPreview) {
             this.trackPageView(window.location.href, document.referrer, navigator.userAgent);
           }
 
           if (errors && errors.length > 0) {
             errors.forEach(this.showError);
+            // A page we never crawled is normal traffic, not a snippet failure.
+            this.sendReport(errors.length === 1 && errors[0] === "Page doesn't exist" ? 'unknown' : 'payload');
             return;
-          }
-          if (!is_active) {
-            console.warn('Subscribe to automated SEO On-Page Optimizations at https://seojuice.io/pricing');
           }
 
           this.track_page_views = track_page_views;
           this.track_link_clicks = track_link_clicks;
 
-          this.updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title });
-          this.updateH1(h1);
-          this.processStructuredData(structured_data);
-          const linksChanged = this.processLinks(suggestions, isAsian, insert_into_content_only, custom_link_class);
-          this.processImages(images, base);
-          this.processAccessibilityElements(accessibility);
-          this.processAccessibilityFixes(data.accessibility_config);
-          this.processBrokenLinkFixes(data.broken_link_fixes);
+          this.current = { url: url || this.cleanUrl(window.location.href), data, reapplies: 0 };
+          this.applyChanges(data);
+          this.sendReport();
+          this.watchPage();
+        },
+
+        // Every change is safe to repeat: a second pass only adds what is missing.
+        applyChanges(data) {
+          // Our own edits must not wake the watcher.
+          if (this.observer) this.observer.disconnect();
+          this.skips = { rb1: 0, rb5: 0 };
+          this.counts = { asked: 0, applied: 0 };
+          try {
+            this.updateMetaTags(data);
+            this.updateH1(data.h1);
+            this.processStructuredData(data.structured_data);
+            const missing = this.processLinks(data.suggestions, data.isAsian, data.insert_into_content_only, data.custom_link_class);
+            if (this.current) this.current.missing = missing;
+            this.processImages(data.images, data.base, data.overwrite_existing_alt_text === true);
+            this.processAccessibilityElements(data.accessibility);
+            this.processAccessibilityFixes(data.accessibility_config);
+            this.processBrokenLinkFixes(data.broken_link_fixes);
+          } finally {
+            if (this.observer) this.observer.observe(document, { childList: true, subtree: true, characterData: true });
+          }
+        },
+
+        // Frameworks and late scripts can render content after our pass, or
+        // re-render the nodes we changed. Apply the same answer again once
+        // the page is quiet, a bounded number of times per page. New text
+        // counts only while a link has found no place yet, so page noise
+        // after a complete pass does not use up the passes.
+        watchPage() {
+          if (this.observer || typeof MutationObserver === 'undefined') return;
+          const inert = /^(SCRIPT|STYLE|LINK|META|NOSCRIPT|TEMPLATE|IFRAME)$/;
+          const relevant = (record) => {
+            for (const node of record.removedNodes) {
+              if (node.nodeType === 1 && (node.matches('a.seojuice-link') || node.querySelector('a.seojuice-link'))) return true;
+            }
+            for (const node of record.addedNodes) {
+              if (node.nodeType === 1 && (node.matches('h1') || node.querySelector('h1'))) return true;
+            }
+            if (!this.current.missing) return false;
+            // A framework can turn a placeholder into the real text in place.
+            if (record.type === 'characterData') return record.target.data.length >= 20;
+            for (const node of record.addedNodes) {
+              if (node.nodeType === 1 && inert.test(node.tagName)) continue;
+              if ((node.nodeType === 1 || node.nodeType === 3) && node.textContent.length >= 20) return true;
+            }
+            return false;
+          };
+          let quiet = null;
+          let cap = null;
+          const reapply = () => {
+            clearTimeout(quiet);
+            clearTimeout(cap);
+            quiet = cap = null;
+            const current = this.current;
+            if (!current || current.reapplies >= 10 || current.url.split('#')[0] !== this.cleanUrl(window.location.href).split('#')[0]) return;
+            current.reapplies += 1;
+            this.applyChanges(current.data);
+          };
+          this.observer = new MutationObserver((records) => {
+            if (!this.current || this.current.reapplies >= 10 || !records.some(relevant)) return;
+            clearTimeout(quiet);
+            quiet = setTimeout(reapply, 50);
+            if (!cap) cap = setTimeout(reapply, 1000);
+          });
+          // The whole document: a framework may replace <body> itself.
+          this.observer.observe(document, { childList: true, subtree: true, characterData: true });
+        },
+
+        // Resolves once the page is parsed and, on a server-rendered framework
+        // page, hydrated. React 18 discards and re-renders the whole page when
+        // hydration meets nodes it did not render, so nothing changes before.
+        whenPageReady() {
+          return this.ready || (this.ready = new Promise((resolve) => {
+            const start = () => this.whenHydrated().then(resolve);
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+            else start();
+          }));
+        },
+
+        whenHydrated() {
+          const framework = this.detectFramework();
+          if (!framework) return Promise.resolve();
+          return new Promise((resolve) => {
+            let poll = null;
+            let done = false;
+            // No hydration signal (Svelte, or a framework we cannot read):
+            // fall back to the old timing, 250 ms after the load event.
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(poll);
+              resolve();
+            };
+            const afterLoad = () => setTimeout(finish, 250);
+            if (document.readyState === 'complete') afterLoad();
+            else window.addEventListener('load', afterLoad, { once: true });
+            setTimeout(finish, 5000);
+            const check = () => {
+              if (this.isHydrated(framework)) finish();
+              else if (!done) poll = setTimeout(check, 50);
+            };
+            check();
+          });
+        },
+
+        detectFramework() {
+          const byId = (id) => document.getElementById(id);
+          const w = window;
+          if (byId('__next') || w.__NEXT_DATA__ || w.__next_f || byId('___gatsby') || w.__remixContext
+            || w.__reactRouterContext || document.querySelector('[data-reactroot]') || this.reactContainer()) return 'react';
+          if (byId('__nuxt') || w.__NUXT__ || byId('__NUXT_DATA__') || document.querySelector('[data-server-rendered]')) return 'vue';
+          if (document.querySelector('[ng-server-context], [ngh]')) return 'angular';
+          if (Object.keys(w).some((k) => k.startsWith('__sveltekit_'))) return 'svelte';
+          return null;
+        },
+
+        hasKey(node, prefix) {
+          return Object.keys(node).some((k) => k.startsWith(prefix));
+        },
+
+        reactContainer() {
+          const candidates = [document, document.documentElement, document.body, document.getElementById('__next'),
+            document.getElementById('___gatsby'), document.getElementById('root'), document.getElementById('app')];
+          return candidates.find((node) => node && this.hasKey(node, '__reactContainer$')) || null;
+        },
+
+        isHydrated(framework) {
+          if (framework === 'react') {
+            const container = this.reactContainer();
+            if (!container) return false;
+            const root = container === document ? document.body : container;
+            const nodes = Array.from(root.querySelectorAll('h1, p, li'));
+            const middle = Math.max(0, Math.floor(nodes.length / 2) - 5);
+            const sample = nodes.length <= 30 ? nodes
+              : nodes.slice(0, 10).concat(nodes.slice(middle, middle + 10), nodes.slice(-10));
+            if (!sample.length) return false;
+            return sample.every((node) => {
+              if (this.hasKey(node, '__reactFiber$')) return true;
+              // React never claims the children of a dangerouslySetInnerHTML
+              // element (CMS content). Any other node without a fiber sits in
+              // a Suspense boundary that is not hydrated yet.
+              for (let el = node.parentElement; el && el !== root.parentElement; el = el.parentElement) {
+                const propsKey = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+                if (propsKey) return !!(el[propsKey] && el[propsKey].dangerouslySetInnerHTML);
+              }
+              return false;
+            });
+          }
+          if (framework === 'vue') {
+            const root = document.querySelector('#__nuxt, #app, [data-server-rendered]');
+            return !!(root && (root.__vue_app__ || root.__vue__));
+          }
+          if (framework === 'angular') {
+            // Angular removes each [ngh] attribute as it claims that element,
+            // in every build. Without hydration there is no [ngh] and no
+            // __nghData__ in the transfer state: keep waiting (load fallback).
+            if (document.querySelector('[ngh]')) {
+              this.sawNgh = true;
+              return false;
+            }
+            return !!this.sawNgh || Array.from(document.querySelectorAll('script[type="application/json"]'))
+              .some((el) => el.textContent.includes('"__nghData__"'));
+          }
+          return false;
+        },
+
+        // After a client-side route change, wait until the framework stops
+        // replacing the page, at most 1 s.
+        whenDomSettles() {
+          return new Promise((resolve) => {
+            if (typeof MutationObserver === 'undefined' || !document.body) return resolve();
+            let quiet = null;
+            let cap = null;
+            const observer = new MutationObserver(() => {
+              clearTimeout(quiet);
+              quiet = setTimeout(finish, 50);
+            });
+            function finish() {
+              observer.disconnect();
+              clearTimeout(quiet);
+              clearTimeout(cap);
+              resolve();
+            }
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+            quiet = setTimeout(finish, 50);
+            cap = setTimeout(finish, 1000);
+          });
         },
   
         updateMetaTags({ og_title, og_description, og_url, og_image, meta_description, meta_keywords, title }) {
@@ -272,6 +559,7 @@ if (typeof window.SEOJuice === 'undefined') {
           metaTagsConfig.forEach(({ selector, content, type, attr }) => {
             if (!content) return;
             if (content === 'null') return;
+            this.counts.asked++;
   
             let tag = document.querySelector(selector);
   
@@ -283,10 +571,12 @@ if (typeof window.SEOJuice === 'undefined') {
               tag.setAttribute('content', content);
               document.head.appendChild(tag);
             }
+            if (tag.getAttribute('content') === content) this.counts.applied++;
           });
   
           // Handle title separately
           if (title) {
+            this.counts.asked++;
             let titleTag = document.querySelector('title');
             if (titleTag) {
               titleTag.textContent = title;
@@ -295,20 +585,26 @@ if (typeof window.SEOJuice === 'undefined') {
               titleTag.textContent = title;
               document.head.appendChild(titleTag);
             }
+            if (titleTag.textContent === title) this.counts.applied++;
           }
         },
   
         updateH1(h1) {
           if (!h1) return;
+          this.counts.asked++;
 
           const existingH1s = document.querySelectorAll('h1');
 
           // Multiple H1s — too risky to manipulate
-          if (existingH1s.length > 1) return;
+          if (existingH1s.length > 1) {
+            this.skips.rb5++;
+            return;
+          }
 
           if (existingH1s.length === 1) {
             // Replace existing H1 text
             existingH1s[0].textContent = h1;
+            this.counts.applied++;
           } else {
             // No H1 — create and prepend to main content area
             const h1Element = document.createElement('h1');
@@ -320,6 +616,7 @@ if (typeof window.SEOJuice === 'undefined') {
               || document.querySelector('#content');
             if (container) {
               container.prepend(h1Element);
+              this.counts.applied++;
             }
           }
         },
@@ -440,6 +737,7 @@ if (typeof window.SEOJuice === 'undefined') {
             document.head.appendChild(script);
 
           } catch (error) {
+            if (this.rep && this.rep.err === 'none') this.rep.err = 'schema';
             this.showError('Failed to process structured data: ' + error.message);
           }
         },
@@ -450,9 +748,23 @@ if (typeof window.SEOJuice === 'undefined') {
           const contentOnlyTags = '.content, .article, .prose, .article-section, .content-area, .post-body, .post-content, .elementor-element, .elementor-widget-container, .elementor-widget-theme-post-content, .blog-post, .article-body, .spnc-post-content, .article-body, .articlebody, .wysiwyg-text, .entry-content, .detail-description, .product-description';
           const alreadyReplaced = new Set();
           const extraClass = safeClassNames(custom_link_class);
+          this.undoForeignWrites();
+          // A repeat pass keeps the links an earlier pass placed.
+          const placed = new Set();
+          document.querySelectorAll('a.seojuice-link').forEach(a => placed.add(a.getAttribute('href') + '\n' + a.textContent.toLowerCase()));
+          const textIndex = this.indexTextNodes(document.body);
+          let missing = 0;
           links.forEach(link => {
             const href = safeHttpUrl(link.url);
             if (!href) return;
+            this.counts.asked++;
+            if (placed.size && typeof link.keyword === 'string') {
+              const text = new DOMParser().parseFromString(link.keyword, 'text/html').body.textContent || '';
+              if (placed.has(href + '\n' + text.toLowerCase())) {
+                this.counts.applied++;
+                return;
+              }
+            }
             const el = document.createElement('a');
             el.href = href;
             el.innerText = link.keyword;
@@ -462,23 +774,28 @@ if (typeof window.SEOJuice === 'undefined') {
               el.className += ' ' + extraClass;
             }
   
-            this.replaceText(document.body, link.keyword, el, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced);
+            const before = alreadyReplaced.size;
+            this.replaceText(document.body, link.keyword, el, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced, link.context, textIndex);
+            if (alreadyReplaced.size === before) missing += 1;
+            else this.counts.applied++;
           });
-          return alreadyReplaced.size > 0;
+          // Links with no place on the page yet; the watcher retries them.
+          return missing;
         },
         // We track anonymous statistics about internal links clicks that were generated by us.
         // No cookies are used.
-        linkClick(clickedUrl, sourceUrl) {
+        linkClick(clickedUrl, sourceUrl, changeId) {
           try {
             // Get referrer information
             const referrer = document.referrer || '';
             const cleanReferrer = referrer.split('?')[0];
   
             // Send tracking request asynchronously with referrer
-            const trackingUrl = new URL('https://smart.seojuice.io/clicks');
+            const trackingUrl = new URL(dataBase() + '/clicks');
             trackingUrl.searchParams.set('url', clickedUrl);
             trackingUrl.searchParams.set('source', sourceUrl);
             trackingUrl.searchParams.set('referrer', cleanReferrer);
+            if (changeId && /^\d+$/.test(String(changeId))) trackingUrl.searchParams.set('rt', String(changeId));
   
             fetch(trackingUrl.toString()).catch(error => {});
           } catch (error) {}
@@ -522,7 +839,7 @@ if (typeof window.SEOJuice === 'undefined') {
               utmSource = new URL(pageUrl).searchParams.get('utm_source') || '';
             } catch (e) {}
   
-            const viewUrl = new URL('https://smart.seojuice.io/views');
+            const viewUrl = new URL(dataBase() + '/views');
             viewUrl.searchParams.set('url', cleanPageUrl);
             viewUrl.searchParams.set('referrer', referrer);
             viewUrl.searchParams.set('user_agent', userAgent);
@@ -534,45 +851,89 @@ if (typeof window.SEOJuice === 'undefined') {
           } catch (error) {}
         },
   
-        replaceText(node, keyword, link, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced) {
-          const walker = document.createTreeWalker(
-            node,
-            NodeFilter.SHOW_TEXT,
-            {
-              acceptNode: function(node) {
-                const parent = node.parentNode;
-                const grandparent = parent.parentNode;
-  
-                // Check for content-only restriction
-                if (insertIntoContentOnly && !parent.closest(contentOnlyTags)) {
-                  return NodeFilter.FILTER_REJECT;
-                }
-  
-                // Check for .link class
-                if (node.classList?.contains('link') || parent.classList?.contains('link') || grandparent.classList?.contains('link')) {
-                  return NodeFilter.FILTER_REJECT;
-                }
-  
-                // Check unwanted tags
-                const unwantedTags = ["H1", "H2", "H3", "H4", "H5", "A", "CANVAS", "TABLE", "IMG", "FIGCAPTION", "SCRIPT"];
-                if (unwantedTags.includes(parent.tagName) || unwantedTags.includes(grandparent.tagName)) {
-                  return NodeFilter.FILTER_REJECT;
-                }
-  
-                // Skip nodes with too little text to avoid replacing menu items etc
-                if (node.textContent.trim().length < 20 || node.textContent.trim().length < keyword.length * 3) {
-                  return NodeFilter.FILTER_REJECT;
-                }
-  
-                return NodeFilter.FILTER_ACCEPT;
-              }
-            }
-          );
-  
+        // Nearest ancestor element commonly styled as a block (card, list item,
+        // table cell, etc). Used only by the teaser-card guard in replaceText
+        // below, to reason about "the visible chunk of copy this text lives in"
+        // without depending on computed CSS (unavailable/unreliable pre-paint).
+        nearestBlockAncestor(el) {
+          const blockTags = ["DIV", "P", "SECTION", "ARTICLE", "LI", "TD", "TH", "HEADER", "FOOTER", "ASIDE", "BLOCKQUOTE"];
+          let current = el;
+          while (current && current !== document.body && current.tagName) {
+            if (blockTags.includes(current.tagName)) return current;
+            current = current.parentElement;
+          }
+          return el;
+        },
+
+        // Every text node under root that a keyword could link, in document
+        // order, with the text the link filters read. processLinks builds it
+        // once and keeps it current after each inserted link, instead of
+        // walking the whole page per keyword.
+        indexTextNodes(root) {
+          const entries = [];
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) this.addTextEntry(entries, walker.currentNode);
+          return entries;
+        },
+
+        // Skips text the filters always reject: under 20 characters, or below
+        // an unwanted tag. Neither changes while links are inserted.
+        addTextEntry(entries, node) {
+          const text = node.textContent;
+          const trimmedLength = text.trim().length;
+          if (trimmedLength < 20) return;
+          const parent = node.parentNode;
+          if (unwantedTags.includes(parent.tagName) || unwantedTags.includes(parent.parentNode.tagName)) return;
+          entries.push({ node, text, trimmedLength, upper: null, words: null });
+        },
+
+        replaceText(node, keyword, link, isAsian, insertIntoContentOnly, contentOnlyTags, alreadyReplaced, context, textIndex) {
+          if (alreadyReplaced.has(keyword.toLowerCase())) return;
+          const entries = textIndex || this.indexTextNodes(node);
+
           // Normalize the keyword to handle UTF-8 characters
           const plainTextPhrase = new DOMParser().parseFromString(keyword, 'text/html').body.textContent || "";
           const escapedPlainTextPhrase = plainTextPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  
+          const upperPhrase = plainTextPhrase.toUpperCase();
+          const minLength = Math.max(20, keyword.length * 3);
+
+          const accepts = (entry) => {
+            // Skip nodes with too little text to avoid replacing menu items etc
+            if (entry.trimmedLength < minLength) return false;
+
+            // A case-insensitive regex match implies the upper-cased text holds
+            // the upper-cased phrase, so a node without it never matches. This
+            // cheap check runs before the ancestor checks, which read the DOM.
+            if (entry.upper === null) entry.upper = entry.text.toUpperCase();
+            if (!entry.upper.includes(upperPhrase)) return false;
+
+            const textNode = entry.node;
+            const parent = textNode.parentNode;
+            const grandparent = parent.parentNode;
+
+            // Check for content-only restriction
+            if (insertIntoContentOnly && !parent.closest(contentOnlyTags)) return false;
+
+            // Check for .link class
+            if (textNode.classList?.contains('link') || parent.classList?.contains('link') || grandparent.classList?.contains('link')) {
+              return false;
+            }
+
+            // Reject a compact teaser card: a short block (<200 chars) that
+            // has no link of its own but is immediately followed by a
+            // sibling <a> — its own CTA button (e.g. "En savoir plus").
+            // Text here reads like a product teaser, not article copy a
+            // link should land in. Checked in one direction only (next,
+            // not previous) so a block that merely follows some other
+            // card's unrelated CTA is never caught by mistake.
+            const block = this.nearestBlockAncestor(parent);
+            if (block.nextElementSibling?.tagName === 'A' && block.textContent.trim().length < 200 && !block.querySelector('a')) {
+              return false;
+            }
+
+            return true;
+          };
+
           const regex = isAsian
             ? new RegExp(`(?<=[\\p{IsHan}\\p{IsBopo}\\p{IsHira}\\p{IsKatakana}]?)${escapedPlainTextPhrase}[\\.{!\\?}(|\\]\\\\]?(?![a-zA-Z])(?=[\\)\\/]?)`, 'i')
             : new RegExp(
@@ -581,25 +942,86 @@ if (typeof window.SEOJuice === 'undefined') {
               `(?=$|\\s|[)\\]}>"'»›"'|/]|\\-|[.,:;!?]|'|'|')`,
               'gi'
             );
-  
-          while (walker.nextNode()) {
-            const textNode = walker.currentNode;
-            if (alreadyReplaced.has(keyword.toLowerCase())) return;
-  
-            const match = textNode.textContent.match(regex);
-            if (match) {
+
+          // Collects accepted matches in DOM order; with stopAtFirst it returns
+          // as soon as one is found.
+          const candidates = [];
+          const collect = (stopAtFirst) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (!accepts(entry)) continue;
+              const match = entry.text.match(regex);
+              if (!match) continue;
               const matchedText = match[0];
               const anchorIndex = matchedText.toLowerCase().indexOf(keyword.toLowerCase());
-  
-              if (anchorIndex !== -1) {
-                if (this.isCompleteWordOrPhrase(matchedText, keyword)) {
-                  this.replaceTextWithLink(textNode, matchedText, anchorIndex, keyword, link);
-                  alreadyReplaced.add(keyword.toLowerCase());
-                  return;
-                }
-              }
+              if (anchorIndex === -1) continue;
+              if (!this.isCompleteWordOrPhrase(matchedText, keyword)) continue;
+              candidates.push({ textNode: entry.node, matchedText, anchorIndex, entry, index: i });
+              if (stopAtFirst) return;
             }
-          }
+          };
+
+          // Backwards compatibility: with no context (older cached payloads,
+          // or a suggestion whose matched_text was never captured), behave
+          // exactly as before — first accepted match in DOM order wins.
+          //
+          // Context-aware: the backend picked a specific sentence at
+          // generation time (matched_text). Collect every DOM location the
+          // keyword could go, then prefer whichever text node's surrounding
+          // words overlap that sentence, instead of always taking the first
+          // DOM occurrence — that's what let a hero-section anchor text land
+          // inside an unrelated compact teaser card sharing the same keyword.
+          collect(!context);
+          if (candidates.length === 0) return;
+
+          const chosen = (context && this.pickContextMatch(candidates, context)) || candidates[0];
+          const afterLink = this.replaceTextWithLink(chosen.textNode, chosen.matchedText, chosen.anchorIndex, keyword, link);
+          // The split shortened the chosen node and added the rest after the
+          // link. The link's own text sits under an <a>, which no keyword accepts.
+          const parts = [];
+          this.addTextEntry(parts, chosen.textNode);
+          this.addTextEntry(parts, afterLink);
+          entries.splice(chosen.index, 1, ...parts);
+          alreadyReplaced.add(keyword.toLowerCase());
+        },
+
+        // Normalizes text to lowercase word tokens (Unicode-aware, so accented
+        // words like "qualité" and "certifiée" tokenize correctly).
+        normalizeWords(text) {
+          return ((text || '').toLowerCase().normalize('NFKC').match(/[\p{L}\p{N}]+/gu)) || [];
+        },
+
+        // The stored matched_text is a normalized excerpt, not a byte-exact
+        // substring of the rendered DOM — whitespace, entities and minor page
+        // edits since generation time all differ it from the live text. Rather
+        // than require an exact (or even fuzzy-substring) match, score each
+        // candidate node by how many significant (4+ char) context words it
+        // shares with the excerpt, and take the highest-scoring one. This is
+        // forgiving of paraphrase/reflow while still being decisive: a
+        // teaser card sharing only the keyword itself scores 0, while the
+        // hero block the backend actually picked shares many surrounding
+        // words with the stored excerpt.
+        pickContextMatch(candidates, context) {
+          const contextWords = new Set(this.normalizeWords(context).filter(w => w.length >= 4));
+          if (contextWords.size === 0) return null;
+
+          let best = null;
+          let bestScore = 0;
+          candidates.forEach(candidate => {
+            // Cached per node: the same paragraphs are candidates for many keywords.
+            const entry = candidate.entry;
+            const nodeWords = entry.words || (entry.words = this.normalizeWords(entry.text));
+            let score = 0;
+            nodeWords.forEach(w => { if (w.length >= 4 && contextWords.has(w)) score++; });
+            if (score > bestScore) {
+              bestScore = score;
+              best = candidate;
+            }
+          });
+
+          // Require at least 2 shared significant words so a single
+          // coincidental match never outranks the plain first-match fallback.
+          return bestScore >= 2 ? best : null;
         },
   
         isCompleteWordOrPhrase(matchedText, keyword) {
@@ -611,18 +1033,44 @@ if (typeof window.SEOJuice === 'undefined') {
         replaceTextWithLink(textNode, matchedText, anchorIndex, keyword, link) {
           const matchIndex = textNode.textContent.indexOf(matchedText);
           const newLink = link.cloneNode(true);
+          // Anchor text must be the page's own text, not the stored (often
+          // lowercased) keyword — otherwise we silently rewrite the
+          // customer's published copy (ticket #34). Read the slice before
+          // splitText() truncates textNode's own textContent.
+          newLink.textContent = textNode.textContent.substr(matchIndex + anchorIndex, keyword.length);
           const afterLink = textNode.splitText(matchIndex + anchorIndex);
           afterLink.textContent = afterLink.textContent.substring(keyword.length);
           textNode.parentNode.insertBefore(newLink, afterLink);
+          this.splitData.set(textNode, textNode.data);
+          this.splitData.set(afterLink, afterLink.data);
   
-          if (this.track_link_clicks) {
-            newLink.addEventListener('click', (e) => {
-              this.linkClick(newLink.href, window.location.href);
-            });
-          }
+          return afterLink;
+        },
+
+        // Svelte and Vue keep the text node they rendered and write the next
+        // route's text into it. Our split left only the part before the link in
+        // that node, so the new text would sit beside the old link and the old
+        // rest. When a node we left was written by the page, drop our link and
+        // the text after it; the new pass then links the new text.
+        undoForeignWrites() {
+          this.splitData.forEach((data, node) => {
+            if (!node.isConnected) {
+              this.splitData.delete(node);
+              return;
+            }
+            if (node.data === data) return;
+            this.splitData.delete(node);
+            let next = node.nextSibling;
+            while (next && (this.splitData.has(next) || (next.nodeType === 1 && next.classList.contains('seojuice-link')))) {
+              const after = next.nextSibling;
+              this.splitData.delete(next);
+              next.remove();
+              next = after;
+            }
+          });
         },
   
-        processImages(images, base) {
+        processImages(images, base, overwriteExisting) {
           if (!Array.isArray(images)) return;
   
           // Get all images once upfront
@@ -641,7 +1089,7 @@ if (typeof window.SEOJuice === 'undefined') {
 
           // Resolve against the payload base (page.url), not location.href, so
           // the key equals the stored urljoin(page.url, raw) form.
-          const matchKey = (candidate, baseUrl) => {
+          const matchKey = (candidate, baseUrl, unwrapped = false) => {
             if (!candidate) return null;
             let resolved;
             try {
@@ -654,6 +1102,11 @@ if (typeof window.SEOJuice === 'undefined') {
               }
             }
             if (resolved.protocol === 'data:' || resolved.protocol === 'blob:') return null;
+            // Next.js optimizer: the image is the `url` param, not the endpoint. Unwrap once.
+            if (!unwrapped && (resolved.pathname === '/_next/image' || resolved.pathname === '/_next/image/')) {
+              const original = resolved.searchParams.get('url');
+              if (original) return matchKey(original, resolved.href, true);
+            }
             let path = resolved.pathname;
             try {
               path = decodeURI(path);
@@ -683,15 +1136,30 @@ if (typeof window.SEOJuice === 'undefined') {
             if (key !== null && img.alt_text) imageMap.set(key, img.alt_text);
           });
   
+          this.counts.asked += imageMap.size;
+          const satisfied = new Set();
           imgElements.forEach(img => {
             for (const candidate of imageCandidates(img)) {
               const key = matchKey(candidate, base);
               if (key !== null && imageMap.has(key) && imageMap.get(key)) {
-                img.alt = imageMap.get(key);
+                const current = img.getAttribute('alt') || '';
+                if (current === imageMap.get(key)) {
+                  satisfied.add(key);
+                  return;
+                }
+                // An alt we wrote earlier is not the site's own: frameworks reuse the node for the next route's image.
+                if (overwriteExisting || current.trim().length < 5 || this.writtenAlts.get(img) === current || img.getAttribute('data-seojuice') === 'alt') {
+                  img.alt = imageMap.get(key);
+                  this.writtenAlts.set(img, img.alt);
+                  satisfied.add(key);
+                } else {
+                  this.skips.rb1++;
+                }
                 return;
               }
             }
           });
+          this.counts.applied += satisfied.size;
         },
   
         processAccessibilityElements(accessibilityData) {
@@ -799,22 +1267,72 @@ if (typeof window.SEOJuice === 'undefined') {
 
         fixClickableDivs() {
           document.querySelectorAll('div[onclick], span[onclick]').forEach(el => {
+            // Never touch a consent/CMP banner — it's a compliance surface
+            // we don't own, and its nested div[onclick] structure is exactly
+            // the shape that amplifies below.
+            if (this.isInsideConsentContainer(el)) return;
+
             if (!el.getAttribute('role')) el.setAttribute('role', 'button');
             if (!el.getAttribute('tabindex')) el.setAttribute('tabindex', '0');
             if (!el.getAttribute('aria-label')) {
               const text = (el.textContent || '').trim().substring(0, 100);
               if (text) el.setAttribute('aria-label', text);
             }
-            // Allow keyboard activation
-            if (!el.getAttribute('onkeydown')) {
-              el.addEventListener('keydown', function(e) {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  this.click();
-                }
-              });
-            }
+
+            // A nested clickable (div[onclick] inside another div[onclick])
+            // only needs ONE keyboard-activation handler — the outermost.
+            // Wiring every level makes a single Enter press amplify into
+            // multiple onclick activations as the synthetic click bubbles
+            // into each ancestor's own keydown listener.
+            if (el.parentElement && el.parentElement.closest('div[onclick], span[onclick]')) return;
+
+            // Allow keyboard activation. Guard with a real marker — the
+            // inline-attribute check `onkeydown` is never set by
+            // addEventListener, so it can't detect an already-bound
+            // listener and would stack a new one on every call.
+            if (el.dataset.sjKeydownBound) return;
+            el.dataset.sjKeydownBound = '1';
+            el.addEventListener('keydown', function(e) {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                this.click();
+              }
+            });
           });
+        },
+
+        // Broad, cheap (one ancestor walk per candidate) detection of known
+        // consent/CMP banners so fixClickableDivs never rewrites a
+        // compliance surface we don't own. Matches common CMP id/class/
+        // attribute substrings, plus any dialog-ish ancestor whose own text
+        // reads like a cookie/consent notice. If nothing matches, the
+        // element is processed as before — we never silently skip everything.
+        isInsideConsentContainer(el) {
+          const markers = [
+            'getterms', 'cookie', 'consent', 'cmp', 'gdpr', 'onetrust', 'cookiebot',
+            'iubenda', 'termly', 'klaro', 'osano', 'usercentrics', 'borlabs',
+            'complianz', 'didomi', 'quantcast', 'trustarc'
+          ];
+          const consentWording = /cookie|consent/i;
+
+          let node = el;
+          while (node && node.nodeType === 1 && node !== document.body) {
+            const haystack = (
+              (node.id || '') + ' ' +
+              (node.className || '') + ' ' +
+              (node.getAttribute('aria-label') || '')
+            ).toLowerCase();
+
+            if (markers.some(marker => haystack.includes(marker))) return true;
+            if (node.hasAttribute('data-cmp') || node.hasAttribute('data-consent')) return true;
+
+            const isDialog = node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true';
+            if (isDialog && consentWording.test(node.textContent || '')) return true;
+
+            node = node.parentElement;
+          }
+          return false;
         },
 
         fixUnlabeledFormControls() {
@@ -857,27 +1375,48 @@ if (typeof window.SEOJuice === 'undefined') {
             });
         },
       };
-  
+
+      // Publish the instance so the outer `typeof window.SEOJuice ===
+      // 'undefined'` guard at the top of this file actually works. Without
+      // this assignment the whole file re-executes on every re-fire (GTM
+      // tag re-trigger, duplicate script tag), stacking duplicate tracking
+      // beacons and listeners.
+      window.SEOJuice = SEOJuice;
+
       function registerListeners() {
         if (typeof window === 'undefined') return;
-        if (typeof window.SEOJuice != 'undefined') return;
-  
+        // Own flag, not a window.SEOJuice check — by this point in a first
+        // (and only) execution window.SEOJuice is already assigned above,
+        // so reusing that check would make this function a permanent no-op.
+        if (window.seojuiceListenersRegistered) return;
+        window.seojuiceListenersRegistered = true;
+
+        document.addEventListener('click', (e) => {
+          if (!SEOJuice.track_link_clicks) return;
+          const link = e.target && e.target.closest ? e.target.closest('a.seojuice-link') : null;
+          if (!link) return;
+          SEOJuice.linkClick(link.href, window.location.href, link.getAttribute('data-seojuice-rt') || link.getAttribute('data-seojuice-cs'));
+        });
+
+        window.addEventListener('pagehide', () => SEOJuice.sendReport('unfinished'));
+
         let currentPath;
+        let route = 0;
   
         function handleRouteChange() {
           // Only trigger if the path has actually changed
           if (currentPath !== window.location.pathname) {
+            const first = currentPath === undefined;
             currentPath = window.location.pathname;
             window.loadedSeojuice = false;
-  
-            // Wait for the DOM to stabilize after route change
-            setTimeout(() => {
-              if (document.readyState === 'complete') {
-                SEOJuice.init();
-              } else {
-                window.addEventListener('load', SEOJuice.init.bind(SEOJuice));
-              }
-            }, 250);
+            const thisRoute = ++route;
+            SEOJuice.viewBase = first ? 0 : performance.now();
+            // The new page's answer loads while the framework renders it.
+            if (!first) SEOJuice.prefetchSuggestions();
+            const ready = SEOJuice.whenPageReady();
+            (first ? ready : ready.then(() => SEOJuice.whenDomSettles())).then(() => {
+              if (thisRoute === route) SEOJuice.init();
+            });
           }
         }
   
@@ -885,6 +1424,11 @@ if (typeof window.SEOJuice === 'undefined') {
         const pushState = history.pushState;
         history.pushState = function() {
           pushState.apply(this, arguments);
+          handleRouteChange();
+        };
+        const replaceState = history.replaceState;
+        history.replaceState = function() {
+          replaceState.apply(this, arguments);
           handleRouteChange();
         };
   
@@ -903,10 +1447,7 @@ if (typeof window.SEOJuice === 'undefined') {
         }
       }
   
+      SEOJuice.prefetchSuggestions(true);
       registerListeners();
-  
-      setTimeout(() => {
-          SEOJuice.init();
-      }, 2000);
   }
   
