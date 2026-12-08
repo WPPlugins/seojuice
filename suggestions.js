@@ -82,6 +82,21 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
     };
     // Text under these tags (as parent or grandparent) never receives a link.
     const unwantedTags = ["H1", "H2", "H3", "H4", "H5", "A", "CANVAS", "TABLE", "IMG", "FIGCAPTION", "SCRIPT"];
+    // Text patches: the block and forbidden-region lists mirror seojuice/utils/snippet_blocks.json.
+    // Whitespace is Python str.split(): JS \s differs (U+FEFF; lacks U+001C-001F, U+0085).
+    const WS_RE = /[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
+    const normalizeText = (t) => (t || '').split(WS_RE).filter((part) => part.length).join(' ');
+    const PATCH_BLOCKS = 'p, h2, h3, h4, h5, h6, li, blockquote';
+    const PATCH_FORBIDDEN = 'nav, header, footer, aside, form, button, label, select, textarea, template, noscript, iframe, [contenteditable], [aria-hidden="true" i]';
+    const FORBIDDEN_ATTR_PREFIX = 'data-seojuice';
+    const hasSeojuiceAttr = (el) => {
+      for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        for (const a of n.attributes) if (a.name.startsWith(FORBIDDEN_ATTR_PREFIX)) return true;
+      }
+      return false;
+    };
+    // A block a framework may hold several nodes of is left alone: one text node only.
+    const isSingleText = (el) => el.childNodes.length === 1 && el.firstChild.nodeType === 3;
     // Read now: currentScript is null later and under eval. The own host is used
     // only when this script itself came from it; any doubt means smart.
     const ownBase = (() => {
@@ -101,6 +116,8 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
     const safeClassNames = (value) => (typeof value === 'string' && /^[A-Za-z0-9_\- ]{1,200}$/.test(value) ? value : '');
     const SEOJuice = {
         writtenAlts: new WeakMap(),
+        // Elements this page view patched; the CMS writers use the same marker attribute.
+        patched: new Map(),
         splitData: new Map(),
         inflight: new Set(),
         init() {
@@ -108,6 +125,7 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
           
           window.loadedSeojuice = true;
           this.counts = { asked: 0, applied: 0 };
+          this.cp = { asked: 0, applied: 0, miss: 0, ambiguous: 0 };
           this.rep = { on: Math.random() < 0.1, sent: false, err: 'none', src: 'smart', base: this.viewBase || 0 };
   
           const currentPageUrl = this.cleanUrl(window.location.href);
@@ -236,6 +254,12 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
               skips: { rb1: int(skips.rb1), rb5: int(skips.rb5) },
               asked: int(this.counts.asked),
               applied: int(this.counts.applied),
+              cp: {
+                asked: int(this.cp.asked),
+                applied: int(this.cp.applied),
+                miss: int(this.cp.miss),
+                ambiguous: int(this.cp.ambiguous),
+              },
               url: window.location.origin + '/',
             });
             const url = dataBase() + '/snippet-report';
@@ -359,13 +383,77 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
           this.watchPage();
         },
 
+        // True when node, or an ancestor, is an element this page view patched.
+        inPatched(node) {
+          if (!this.patched.size) return false;
+          for (let el = node && node.nodeType === 1 ? node : node && node.parentElement; el; el = el.parentElement) {
+            if (this.patched.has(el)) return true;
+          }
+          return false;
+        },
+
+        // Replaces whole blocks of text with the approved wording. textContent only:
+        // the replacement is never parsed as HTML. Safe to repeat.
+        processTextPatches(patches) {
+          const list = Array.isArray(patches)
+            ? patches.filter((p) => p && p.id != null && /^\d+$/.test(String(p.id)) && typeof p.original_text === 'string' && typeof p.replacement_text === 'string' && normalizeText(p.original_text))
+            : [];
+          const ids = new Set(list.map((p) => String(p.id)));
+          for (const [el, rec] of Array.from(this.patched)) {
+            if (ids.has(rec.id) && el.isConnected) continue;
+            if (el.isConnected) {
+              if (isSingleText(el) && normalizeText(el.textContent) === rec.replacement) el.firstChild.data = rec.original;
+              if (el.getAttribute('data-seojuice-cs') === rec.id) el.removeAttribute('data-seojuice-cs');
+            }
+            this.patched.delete(el);
+          }
+          if (!list.length || !document.body) return;
+          const byText = new Map();
+          for (const el of document.body.querySelectorAll(PATCH_BLOCKS)) {
+            if (el.children.length) continue;
+            const t = normalizeText(el.textContent);
+            if (!byText.has(t)) byText.set(t, []);
+            byText.get(t).push(el);
+          }
+          for (const p of list) {
+            const id = String(p.id);
+            this.cp.asked++;
+            const ours = (el) => {
+              const rec = this.patched.get(el);
+              return !!rec && rec.id === id && el.getAttribute('data-seojuice-cs') === id;
+            };
+            const done = (byText.get(p.replacement_text) || []).filter(ours);
+            if (done.length) {
+              this.cp.applied++;
+              continue;
+            }
+            const candidates = (byText.get(p.original_text) || []).filter((el) => {
+              if (el.closest(PATCH_FORBIDDEN)) return false;
+              // A block this patch already marked is only checked from its parent up.
+              return ours(el) ? !hasSeojuiceAttr(el.parentElement) : !hasSeojuiceAttr(el);
+            });
+            if (candidates.length > 1) this.cp.ambiguous++;
+            else if (candidates.length === 0 || !isSingleText(candidates[0])) this.cp.miss++;
+            else {
+              const el = candidates[0];
+              const rec = this.patched.get(el);
+              this.patched.set(el, { id, original: rec ? rec.original : el.textContent, replacement: p.replacement_text });
+              el.firstChild.data = p.replacement_text;
+              el.setAttribute('data-seojuice-cs', id);
+              this.cp.applied++;
+            }
+          }
+        },
+
         // Every change is safe to repeat: a second pass only adds what is missing.
         applyChanges(data) {
           // Our own edits must not wake the watcher.
           if (this.observer) this.observer.disconnect();
           this.skips = { rb1: 0, rb5: 0 };
           this.counts = { asked: 0, applied: 0 };
+          this.cp = { asked: 0, applied: 0, miss: 0, ambiguous: 0 };
           try {
+            this.processTextPatches(data.text_patches);
             this.updateMetaTags(data);
             this.updateH1(data.h1);
             this.processStructuredData(data.structured_data);
@@ -391,6 +479,15 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
           const relevant = (record) => {
             for (const node of record.removedNodes) {
               if (node.nodeType === 1 && (node.matches('a.seojuice-link') || node.querySelector('a.seojuice-link'))) return true;
+            }
+            if (this.patched.size) {
+              // Only blocks this page view patched; the marker attribute alone proves nothing.
+              for (const node of record.removedNodes) {
+                if (node.nodeType !== 1) continue;
+                if (this.patched.has(node)) return true;
+                for (const marked of node.querySelectorAll('[data-seojuice-cs]')) if (this.patched.has(marked)) return true;
+              }
+              if ((record.type === 'childList' || record.type === 'characterData') && this.inPatched(record.target)) return true;
             }
             for (const node of record.addedNodes) {
               if (node.nodeType === 1 && (node.matches('h1') || node.querySelector('h1'))) return true;
@@ -882,6 +979,7 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
           const text = node.textContent;
           const trimmedLength = text.trim().length;
           if (trimmedLength < 20) return;
+          if (this.inPatched(node)) return;
           const parent = node.parentNode;
           if (unwantedTags.includes(parent.tagName) || unwantedTags.includes(parent.parentNode.tagName)) return;
           entries.push({ node, text, trimmedLength, upper: null, words: null });
@@ -1165,62 +1263,47 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
         processAccessibilityElements(accessibilityData) {
           if (!Array.isArray(accessibilityData)) return;
   
+          const hasOwnName = (el, expected) => {
+            const label = (el.getAttribute('aria-label') || '').trim();
+            if (label && label !== (expected || '').trim()) return true;
+            if ((el.getAttribute('aria-labelledby') || '').trim()) return true;
+            if ((el.getAttribute('title') || '').trim()) return true;
+            if ((el.getAttribute('placeholder') || '').trim()) return true;
+            if ((el.labels && el.labels.length) || el.closest('label')) return true;
+            const formField = el.tagName === 'SELECT' || el.tagName === 'INPUT';
+            if (!formField && (el.textContent || '').trim()) return true;
+            return Array.from(el.querySelectorAll('img')).some(
+              img => (img.getAttribute('alt') || '').trim()
+            );
+          };
+  
           accessibilityData.forEach(element => {
-            const { raw_tag, tag_id, class_names, aria_label, element_hash } = element;
+            const { tag_id, aria_label } = element;
+            const stableSelector = element.selector;
   
-            // Try to find the element using various selectors
-            let targetElement = null;
-  
-            // Parse the raw_tag to extract attributes. DOMParser builds an
-            // inert document: nothing in it runs, and it is never attached.
-            const parsedElement = typeof raw_tag === 'string'
-              ? new DOMParser().parseFromString(raw_tag, 'text/html').body.firstElementChild
-              : null;
-  
-            if (parsedElement) {
-              const tagName = parsedElement.tagName.toLowerCase();
-              const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape : v => v.replace(/([^\w-])/g, '\\$1');
-              const attributes = Array.from(parsedElement.attributes)
-                .map(attr => `[${attr.name}="${esc(attr.value)}"]`)
-                .join('');
-  
+            const idEl = tag_id ? document.getElementById(tag_id) : null;
+            let matches = [];
+            if (typeof stableSelector === 'string' && stableSelector) {
               try {
-                // Create a specific selector based on the parsed element
-                const selector = `${tagName}${attributes}`;
-                targetElement = document.querySelector(selector);
+                matches = Array.from(document.querySelectorAll(stableSelector));
               } catch (e) {
-                // Selector still invalid after escaping — skip this element
-              }
-  
-              // If not found, try a more lenient selector
-              if (!targetElement) {
-                const nameVal = parsedElement.getAttribute('name');
-                if (nameVal) {
-                  try {
-                    targetElement = document.querySelector(`${tagName}[name="${esc(nameVal)}"]`);
-                  } catch (e) {
-                    // skip
-                  }
-                }
+                matches = [];
               }
             }
+            const pool = [];
+            (idEl ? [idEl] : []).concat(matches).forEach(el => {
+              if (pool.indexOf(el) === -1) pool.push(el);
+            });
+            if (!pool.length) return;
   
-            // If still not found, try the previous methods
-            if (!targetElement && tag_id) {
-              targetElement = document.getElementById(tag_id);
+            const candidates = pool.filter(el => !hasOwnName(el, aria_label));
+            const identifying = typeof stableSelector === 'string'
+              && (stableSelector.indexOf('[href=') !== -1 || stableSelector.indexOf('[name=') !== -1);
+            let targets = candidates;
+            if (candidates.length > 1 && !identifying) {
+              targets = idEl && candidates.indexOf(idEl) !== -1 ? [idEl] : [];
             }
-            if (!targetElement && class_names) {
-              try {
-                const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape : v => v.replace(/([^\w-])/g, '\\$1');
-                targetElement = document.querySelector(class_names.split(' ').filter(Boolean).map(c => `.${esc(c)}`).join(''));
-              } catch (e) {
-                // skip
-              }
-            }
-  
-            if (targetElement) {
-              this.improveAccessibility(targetElement, aria_label);
-            }
+            targets.forEach(el => this.improveAccessibility(el, aria_label));
           });
         },
   

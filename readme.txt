@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.14.0
+Stable tag: 2.16.0
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 7.4
@@ -137,6 +137,13 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.16.0 =
+* Improved: the main image of a page loads first, so pages show their main content sooner.
+* Improved: images without a size get their real width and height, so the page does not jump while it loads.
+* Added: pages with a social image get a Twitter card, so shared links show the image.
+* Improved: accessibility fixes find their element more reliably, and text fixes apply only to the exact text they replace.
+* Improved: content lookups only answer requests for your own connected site.
 
 = 2.14.0 =
 * Added: a lookup endpoint that finds a published post by its slug across all public post types.
@@ -356,6 +363,9 @@ This plugin connects to SEOJuice services:
 * Basic internal linking
 
 == Upgrade Notice ==
+
+= 2.16.0 =
+Faster main images, image sizes and Twitter cards. No action needed.
 
 = 2.13.0 =
 Security hardening release. We recommend updating. No action needed.

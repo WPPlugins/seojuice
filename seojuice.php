@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.14.0
+Version: 2.16.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -42,13 +42,16 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
+// Changelog 2.16.0: main image loses loading=lazy and gets fetchpriority=high (lcp_image);
+//   known width/height for unsized images (image_dims); twitter:card next to og:image.
+// Changelog 2.15.0: lookup route requires the website id header
 // Changelog 2.14.0: add GET /lookup?slug=&path= — finds the published post behind a
 // slug across every public post type (also types without a REST route) and tells an
 // archive slug (public term or author) from a missing post. Advertised as `lookup`.
 // Text-anchor diffs (empty location_dom) apply only to an element whose whole text
 // equals original_text (whitespace and case ignored), else they are not applied.
 // Advertised as `text_anchor`.
-const SEOJUICE_PLUGIN_VERSION = '2.14.0';
+const SEOJUICE_PLUGIN_VERSION = '2.16.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -500,6 +503,8 @@ function seojuice_transform_html(string $html): string {
 
     $html = seojuice_inject_meta_tags($html, $api_data);
     $html = seojuice_transform_images($html, $api_data);
+    list($html, $img_changed) = seojuice_apply_image_attrs($html, $api_data, $current_url);
+    if ($img_changed && !headers_sent()) { header('x-seojuice-img: ' . seojuice_image_header_value($img_changed)); }
     $html = seojuice_inject_internal_links($html, $api_data);
     $html = seojuice_apply_diffs($html, $api_data);
     $html = seojuice_add_ssr_flag($html, $api_data);
@@ -1115,7 +1120,7 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
         $value = $api_data[$tag['key']] ?? '';
         // A non-string service value must not reach a string-typed builder
         // (TypeError on PHP 8 would break the page render).
-        if (is_string($value) && $value !== '') {
+        if (is_string($value) && $value !== '' && $value !== 'null') {
             $new_tag = ($tag['build'])($value);
             if (isset($tag['pattern'])) {
                 $html = seojuice_replace_or_inject_tag($html, $tag['pattern'], $new_tag);
@@ -1124,6 +1129,27 @@ function seojuice_inject_meta_tags(string $html, array $api_data): string {
             $html = seojuice_replace_meta_tag($html, $tag['attr'], $tag['match'], $new_tag);
             if ($tag['key'] === 'og_image') {
                 $html = seojuice_sync_image_companions($html, $value);
+            }
+        }
+    }
+
+    // Not a payload field: a page that ends up with og:image and no twitter:card gets one.
+    // Mirrors the worker: only with the payload flag twitter_card and a field to apply ("null" is empty).
+    $meta_ran = false;
+    foreach ($meta_tags as $tag) {
+        if (is_string($api_data[$tag['key']] ?? null) && $api_data[$tag['key']] !== '' && $api_data[$tag['key']] !== 'null') { $meta_ran = true; break; }
+    }
+    if ($meta_ran && ($api_data['twitter_card'] ?? false) === true) {
+        $head = seojuice_head_meta_spans($html);
+        if ($head !== null) {
+            $has_og_image = false;
+            $has_card = false;
+            foreach ($head['tags'] as $span) {
+                if (seojuice_meta_span_matches($span, 'property', 'og:image') && ($span[2]['content'] ?? '') !== '') { $has_og_image = true; }
+                if (seojuice_meta_span_matches($span, 'name', 'twitter:card') || seojuice_meta_span_matches($span, 'property', 'twitter:card')) { $has_card = true; }
+            }
+            if ($has_og_image && !$has_card) {
+                $html = seojuice_insert_before_end_tag($html, 'head', '<meta name="twitter:card" content="summary_large_image">');
             }
         }
     }
@@ -1382,6 +1408,144 @@ function seojuice_transform_images(string $html, array $api_data): string {
     }
 
     return $out . substr($html, $last);
+}
+
+// Absolute href of $candidate against $base (scheme://host/path?query), for the LCP prefix test.
+function seojuice_img_abs_href(string $candidate, ?string $base): ?string {
+    if ($candidate === '' || preg_match('/^(data|blob):/i', $candidate)) {
+        return null;
+    }
+    $parts = seojuice_img_resolve($candidate, $base);
+    if ($parts === null) {
+        return null;
+    }
+    $query = wp_parse_url($candidate, PHP_URL_QUERY);
+    return $parts[0] . '://' . $parts[1] . $parts[2] . (is_string($query) && $query !== '' ? '?' . $query : '');
+}
+
+function seojuice_img_has_attr(string $attributes, string $name): bool {
+    return preg_match('/(?:^|\s)' . preg_quote($name, '/') . '(?=[\s=\/>]|$)/i', $attributes) === 1;
+}
+
+function seojuice_image_header_value(array $changed): string {
+    return implode(',', array_values(array_intersect(array('lcp', 'dims'), $changed)));
+}
+
+// F6/F7, same rules as the worker's applyImageAttrs: the LCP <img> loses loading="lazy" and
+// gets fetchpriority="high"; an <img> with no size gets the known width/height.
+// Returns [html, changed] with changed a subset of ['lcp', 'dims'].
+function seojuice_apply_image_attrs(string $html, array $api_data, string $request_url = ''): array {
+    $none = array($html, array());
+    $lcp = (isset($api_data['lcp_image']) && is_array($api_data['lcp_image'])
+        && isset($api_data['lcp_image']['url']) && is_string($api_data['lcp_image']['url']) && $api_data['lcp_image']['url'] !== '')
+        ? $api_data['lcp_image'] : null;
+    $base = (isset($api_data['base']) && is_string($api_data['base']) && $api_data['base'] !== '') ? $api_data['base'] : ($request_url !== '' ? $request_url : null);
+    $dims = array();
+    if (isset($api_data['image_dims']) && is_array($api_data['image_dims'])) {
+        foreach ($api_data['image_dims'] as $d) {
+            if (!is_array($d) || !isset($d['url']) || !is_string($d['url']) || !isset($d['width'], $d['height'])
+                || !is_int($d['width']) || !is_int($d['height']) || $d['width'] <= 0 || $d['height'] <= 0) {
+                continue;
+            }
+            $key = seojuice_img_match_key($d['url'], $base, null);
+            if ($key !== null && !isset($dims[$key])) {
+                $dims[$key] = $d;
+            }
+        }
+    }
+    if ($lcp === null && !$dims) {
+        return $none;
+    }
+    $prefix = $lcp !== null && !empty($lcp['prefix']);
+    $lcp_key = ($lcp !== null && !$prefix) ? seojuice_img_match_key($lcp['url'], $base, null) : null;
+
+    // <img> spans in document order; comments and raw-text elements are skipped, <picture> depth tracked.
+    $imgs = array();
+    $depth = 0;
+    $n = strlen($html);
+    $offset = 0;
+    $scan = '/<!--.*?(?:-->|$)|<(script|style|textarea|title)(?=[\s\/>]).*?(?:<\/\1(?=[\s\/>])[^>]*(?:>|$)|$)|<(\/?)(img|picture)(?=[\s\/>])/is';
+    while ($offset < $n && preg_match($scan, $html, $hit, PREG_OFFSET_CAPTURE, $offset)) {
+        $start = $hit[0][1];
+        $offset = $start + max(strlen($hit[0][0]), 1);
+        if (!isset($hit[3])) {
+            continue;
+        }
+        $tag = strtolower($hit[3][0]);
+        if ($tag === 'picture') {
+            $depth = $hit[2][0] === '/' ? max(0, $depth - 1) : $depth + 1;
+            continue;
+        }
+        if ($hit[2][0] === '/') {
+            continue;
+        }
+        $gt = seojuice_link_tag_end($html, $start + 4);
+        if ($gt === -1) {
+            continue;
+        }
+        $imgs[] = array('start' => $start, 'end' => $gt, 'attrs' => substr($html, $start + 4, $gt - $start - 4), 'picture' => $depth > 0);
+        $offset = $gt + 1;
+    }
+
+    $lcp_idx = -1;
+    if ($lcp !== null) {
+        $hits = array();
+        foreach ($imgs as $i => $img) {
+            foreach (seojuice_img_candidates($img['attrs']) as $c) {
+                if ($prefix) {
+                    $href = seojuice_img_abs_href($c, $base);
+                    $ok = $href !== null && strpos($href, $lcp['url']) === 0;
+                } else {
+                    $ok = $lcp_key !== null && seojuice_img_match_key($c, $base, null) === $lcp_key;
+                }
+                if ($ok) { $hits[] = $i; break; }
+            }
+        }
+        if ($hits && (!$prefix || count($hits) === 1)) {
+            $lcp_idx = $hits[0];
+        }
+    }
+
+    $changed = array();
+    $out = '';
+    $last = 0;
+    foreach ($imgs as $i => $img) {
+        $attrs = $img['attrs'];
+        $lcp_done = false;
+        $dims_done = false;
+        if ($i === $lcp_idx) {
+            $next = (string) preg_replace('/\sloading\s*=\s*(?:"lazy"|\'lazy\')/i', '', $attrs);
+            if (!seojuice_img_has_attr($next, 'fetchpriority')) {
+                $next = ' fetchpriority="high"' . $next;
+            }
+            if ($next !== $attrs) { $attrs = $next; $lcp_done = true; }
+        }
+        if ($dims && !$img['picture']
+            && !seojuice_img_has_attr($attrs, 'width') && !seojuice_img_has_attr($attrs, 'height')
+            && !seojuice_img_has_attr($attrs, 'srcset') && !seojuice_img_has_attr($attrs, 'data-srcset')) {
+            $style = seojuice_img_read_attr($attrs, 'style');
+            if ($style === null || $style === '' || preg_match('/(?:^|[^-\w])(?:width|height)\s*:/i', $style) !== 1) {
+                foreach (seojuice_img_candidates($attrs) as $c) {
+                    $key = seojuice_img_match_key($c, $base, null);
+                    if ($key !== null && isset($dims[$key])) {
+                        $attrs = ' width="' . $dims[$key]['width'] . '" height="' . $dims[$key]['height'] . '"' . $attrs;
+                        $dims_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($lcp_done || $dims_done) {
+            if ($lcp_done) { $changed['lcp'] = true; }
+            if ($dims_done) { $changed['dims'] = true; }
+            $out .= substr($html, $last, $img['start'] - $last) . '<img' . $attrs . '>';
+            $last = $img['end'] + 1;
+        }
+    }
+    if (!$changed) {
+        return $none;
+    }
+    return array($out . substr($html, $last), array_values(array_intersect(array('lcp', 'dims'), array_keys($changed))));
 }
 
 function seojuice_normalize_image_url(string $url): string {
@@ -1722,6 +1886,23 @@ function seojuice_link_run_allowed(array $stack, bool $content_only): bool {
     return true;
 }
 
+/**
+ * UTF-8 bytes of one Unicode scalar value (callers pass 1..0x10FFFF, no surrogates).
+ * Same result as mb_chr($code, 'UTF-8'), without needing WordPress 7.1's polyfill.
+ */
+function seojuice_utf8_chr($code) {
+    if ($code < 0x80) {
+        return chr($code);
+    }
+    if ($code < 0x800) {
+        return chr(0xC0 | ($code >> 6)) . chr(0x80 | ($code & 0x3F));
+    }
+    if ($code < 0x10000) {
+        return chr(0xE0 | ($code >> 12)) . chr(0x80 | (($code >> 6) & 0x3F)) . chr(0x80 | ($code & 0x3F));
+    }
+    return chr(0xF0 | ($code >> 18)) . chr(0x80 | (($code >> 12) & 0x3F)) . chr(0x80 | (($code >> 6) & 0x3F)) . chr(0x80 | ($code & 0x3F));
+}
+
 // Fills the run's text, entities decoded. Each 'map' entry is one decoded
 // entity (decoded offset, raw offset, decoded length, raw length), so a match
 // maps back to the HTML as written. An entity outside the table stays as
@@ -1747,7 +1928,7 @@ function seojuice_link_decode_run(string $html, array &$run): void {
             } else {
                 $code = (isset($m[2]) && $m[2][1] >= 0) ? hexdec($m[2][0]) : (int) $m[1][0];
                 if ($code > 0 && $code <= 0x10FFFF && ($code < 0xD800 || $code > 0xDFFF)) {
-                    $ch = mb_chr($code, 'UTF-8');
+                    $ch = seojuice_utf8_chr($code);
                     if (!is_string($ch) || $ch === '') {
                         $ch = null;
                     }
@@ -2952,6 +3133,12 @@ function seojuice_lookup_path(string $url): string {
 // reason is ambiguous | not_found | not_a_post. A candidate whose permalink path
 // equals `path` wins; without a path match a single candidate is returned.
 function seojuice_rest_lookup($request) {
+    if (seojuice_request_website_id($request) <= 0) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'message' => 'X-SEOJuice-Website-Id is required',
+        ), 400);
+    }
     $slug = sanitize_title((string) $request->get_param('slug'));
     $raw_path = $request->get_param('path');
     $path = is_string($raw_path) ? rtrim(seojuice_lookup_path($raw_path), '/') : '';
