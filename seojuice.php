@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.16.0
+Version: 2.17.0
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -42,6 +42,8 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
+// Changelog 2.17.0: a customer's own alt text (including an empty alt for a decorative
+// image) replaces the existing alt, whatever its length. Advertised as `alt_customer_override`.
 // Changelog 2.16.0: main image loses loading=lazy and gets fetchpriority=high (lcp_image);
 //   known width/height for unsized images (image_dims); twitter:card next to og:image.
 // Changelog 2.15.0: lookup route requires the website id header
@@ -51,7 +53,7 @@ require_once __DIR__ . '/includes/footprint.php';
 // Text-anchor diffs (empty location_dom) apply only to an element whose whole text
 // equals original_text (whitespace and case ignored), else they are not applied.
 // Advertised as `text_anchor`.
-const SEOJUICE_PLUGIN_VERSION = '2.16.0';
+const SEOJUICE_PLUGIN_VERSION = '2.17.0';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -1323,15 +1325,18 @@ function seojuice_transform_images(string $html, array $api_data): string {
     }
 
     $image_map = array();
+    $override_keys = array();
     foreach ($api_data['images'] as $img) {
         if (!is_array($img)) {
             continue;
         }
-        
-        if (!empty($img['url']) && !empty($img['alt_text'])) {
+        $is_override = !empty($img['customer_override']);
+
+        if (!empty($img['url']) && (!empty($img['alt_text']) || $is_override)) {
             $key = seojuice_img_match_key((string) $img['url'], $base, $request_url);
             if ($key !== null) {
-                $image_map[$key] = $img['alt_text'];
+                $image_map[$key] = isset($img['alt_text']) ? (string) $img['alt_text'] : '';
+                if ($is_override) { $override_keys[$key] = true; }
             }
         }
     }
@@ -1342,7 +1347,7 @@ function seojuice_transform_images(string $html, array $api_data): string {
     
     $overwrite = isset($api_data['overwrite_existing_alt_text']) && $api_data['overwrite_existing_alt_text'] === true;
 
-    $rewrite_tag = function($img_tag, $attributes) use ($image_map, $base, $request_url, $overwrite) {
+    $rewrite_tag = function($img_tag, $attributes) use ($image_map, $override_keys, $base, $request_url, $overwrite) {
             
             $src = null;
             foreach (seojuice_img_candidates($attributes) as $candidate) {
@@ -1368,7 +1373,7 @@ function seojuice_transform_images(string $html, array $api_data): string {
                         $trimmed_alt = trim($existing_alt);
                     }
 
-                    if ($overwrite || mb_strlen($trimmed_alt, 'UTF-8') < 5) {
+                    if ($overwrite || isset($override_keys[$normalized_src]) || mb_strlen($trimmed_alt, 'UTF-8') < 5) {
                         $alt_text = esc_attr($image_map[$normalized_src]);
 
                         if ($has_alt) {
@@ -3080,6 +3085,7 @@ function seojuice_capabilities() {
     if (SEOJUICE_CAP_ALT_INLINE) {
         $caps[] = 'alt_inline';
     }
+    $caps[] = 'alt_customer_override';
     return $caps;
 }
 
@@ -4608,12 +4614,13 @@ function seojuice_alt_url_key(string $url): string {
 }
 
 // Fill empty/short (<5 chars after trim) alt on every <img> in $content whose
-// URL matches $image_url. Tag-level edit only: bytes outside the edited tags are
-// untouched. Returns content, backup items, filled and matched counts.
-function seojuice_fill_inline_alt(string $content, string $image_url, string $alt): array {
+// URL matches $image_url. With $override (customer alt) the 5-char keep is
+// skipped and $alt may be '' (decorative). Tag-level edit only: bytes outside the
+// edited tags are untouched. Returns content, backup items, filled and matched counts.
+function seojuice_fill_inline_alt(string $content, string $image_url, string $alt, bool $override = false): array {
     $out = array('content' => $content, 'items' => array(), 'filled' => 0, 'matched' => 0);
     $key = seojuice_alt_url_key($image_url);
-    if ($key === '' || $alt === '' || !class_exists('WP_HTML_Tag_Processor')) {
+    if ($key === '' || ($alt === '' && !$override) || !class_exists('WP_HTML_Tag_Processor')) {
         return $out;
     }
     $tp = new WP_HTML_Tag_Processor($content);
@@ -4629,7 +4636,9 @@ function seojuice_fill_inline_alt(string $content, string $image_url, string $al
         $idx = $seen[$match_str] ?? 0;
         $seen[$match_str] = $idx + 1;
         list($present, $cur) = seojuice_img_alt_state($tp);
-        if ($present && mb_strlen(trim($cur)) >= 5) { continue; }
+        if ($override) {
+            if ($present && $cur === $alt) { continue; }
+        } elseif ($present && mb_strlen(trim($cur)) >= 5) { continue; }
         $out['items'][] = array(
             'match'         => $match_str,
             'index'         => $idx,
@@ -4684,8 +4693,8 @@ function seojuice_resolve_alt_attachment(string $url): int {
 // written to the database here: the caller saves $content first and only then
 // calls seojuice_commit_inline_alt(), so a failed save leaves no backup and no
 // attachment change.
-function seojuice_apply_inline_alt(string $content, string $url, string $alt): array {
-    $fill = seojuice_fill_inline_alt($content, $url, $alt);
+function seojuice_apply_inline_alt(string $content, string $url, string $alt, bool $override = false): array {
+    $fill = seojuice_fill_inline_alt($content, $url, $alt, $override);
     if ($fill['filled'] < 1) {
         return array('result' => $fill['matched'] > 0 ? 'already_has_alt' : 'image_not_in_post',
                      'content' => $content, 'items' => array());
@@ -4695,12 +4704,12 @@ function seojuice_apply_inline_alt(string $content, string $url, string $alt): a
 
 // Persist the inline backup entry and, as the secondary step, write attachment
 // meta (only when the attachment resolves and its own alt is empty/short).
-function seojuice_commit_inline_alt(int $post_id, int $cs_id, string $url, string $alt, array $items): void {
+function seojuice_commit_inline_alt(int $post_id, int $cs_id, string $url, string $alt, array $items, bool $override = false): void {
     $entry = array('kind' => 'inline', 'items' => $items);
     $att_id = seojuice_resolve_alt_attachment($url);
     if ($att_id) {
         $prior = (string) get_post_meta($att_id, '_wp_attachment_image_alt', true);
-        if (mb_strlen(trim($prior)) < 5) {
+        if ($override ? $prior !== $alt : mb_strlen(trim($prior)) < 5) {
             $entry['attachment'] = array('att_id' => $att_id, 'prior_alt' => $prior, 'wrote_alt' => $alt);
             seojuice_update_post_meta($att_id, '_wp_attachment_image_alt', $alt);
         }
@@ -5085,17 +5094,18 @@ function seojuice_rest_apply_changes($request) {
         } elseif ($type === 'alt_text') {
             $url = isset($payload['image_url']) ? esc_url_raw($payload['image_url']) : '';
             $alt = isset($payload['alt']) ? sanitize_text_field($payload['alt']) : '';
-            if ($url === '' || $alt === '') {
+            $alt_override = !empty($payload['customer_override']) || !empty($payload['overwrite_existing']);
+            if ($url === '' || ($alt === '' && empty($payload['customer_override']))) {
                 $results[(string) $cs_id] = 'skipped';
                 $reasons[(string) $cs_id] = 'invalid_payload';
             } else {
-                $res = seojuice_apply_inline_alt($content, $url, $alt);
+                $res = seojuice_apply_inline_alt($content, $url, $alt, $alt_override);
                 $results[(string) $cs_id] = $res['result'];
                 if ($res['result'] === 'applied') {
                     $content       = $res['content'];
                     $content_dirty = true;
                     $persisted_ids[] = $cs_id;
-                    $alt_commits[]   = array($cs_id, $url, $alt, $res['items']);
+                    $alt_commits[]   = array($cs_id, $url, $alt, $res['items'], $alt_override);
                 } else {
                     $reasons[(string) $cs_id] = $res['result'];
                 }
@@ -5153,7 +5163,7 @@ function seojuice_rest_apply_changes($request) {
         }
     }
     foreach ($alt_commits as $ac) {
-        seojuice_commit_inline_alt($post_id, (int) $ac[0], $ac[1], $ac[2], $ac[3]);
+        seojuice_commit_inline_alt($post_id, (int) $ac[0], $ac[1], $ac[2], $ac[3], $ac[4]);
     }
     if (!empty($persisted_ids)) {
         seojuice_mark_persisted($post_id, $persisted_ids);

@@ -1,9 +1,9 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.16.0
+Stable tag: 2.17.0
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
 License: GPLv2
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -137,6 +137,9 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.17.0 =
+* Added: your own alt text, including an empty alt for a decorative image, now replaces the existing alt.
 
 = 2.16.0 =
 * Improved: the main image of a page loads first, so pages show their main content sooner.

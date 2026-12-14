@@ -1229,9 +1229,13 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
   
           // Create a Map for O(1) lookups
           const imageMap = new Map();
+          const overrideKeys = new Set();
           images.forEach(img => {
+            if (!img.url || !(img.alt_text || img.customer_override)) return;
             const key = matchKey(img.url, base);
-            if (key !== null && img.alt_text) imageMap.set(key, img.alt_text);
+            if (key === null) return;
+            imageMap.set(key, img.alt_text || '');
+            if (img.customer_override) overrideKeys.add(key);
           });
   
           this.counts.asked += imageMap.size;
@@ -1239,9 +1243,15 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
           imgElements.forEach(img => {
             for (const candidate of imageCandidates(img)) {
               const key = matchKey(candidate, base);
-              if (key !== null && imageMap.has(key) && imageMap.get(key)) {
+              if (key !== null && imageMap.has(key) && (imageMap.get(key) || overrideKeys.has(key))) {
                 const current = img.getAttribute('alt') || '';
-                if (current === imageMap.get(key)) {
+                if (current === imageMap.get(key) && (current !== '' || img.hasAttribute('alt'))) {
+                  satisfied.add(key);
+                  return;
+                }
+                if (overrideKeys.has(key)) {
+                  img.alt = imageMap.get(key);
+                  this.writtenAlts.set(img, img.alt);
                   satisfied.add(key);
                   return;
                 }

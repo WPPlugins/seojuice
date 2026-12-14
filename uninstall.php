@@ -5,6 +5,8 @@
  * Cleans up all plugin data when the plugin is deleted via the WordPress admin.
  */
 
+if (!defined('ABSPATH')) { exit; }
+
 if (!defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
