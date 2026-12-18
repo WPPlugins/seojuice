@@ -1,7 +1,7 @@
 === SEOJuice ===
 Contributors: seojuice
 Tags: seo, internal links, ai search, meta tags, visibility tracking
-Stable tag: 2.17.0
+Stable tag: 2.17.1
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
@@ -137,6 +137,9 @@ This plugin connects to SEOJuice services:
 5. Settings Page - Mode switching and cache management
 
 == Changelog ==
+
+= 2.17.1 =
+* Improved compatibility with WP Rocket.
 
 = 2.17.0 =
 * Added: your own alt text, including an empty alt for a decorative image, now replaces the existing alt.

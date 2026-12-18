@@ -3,7 +3,7 @@
 Plugin Name: SEOJuice
 Description: SEOJuice automated on-page SEO optimization with server-side rendering for better performance and crawlability.
 Author: Vadim Kravcenko
-Version: 2.17.0
+Version: 2.17.1
 Author URI: https://seojuice.io
 License: GPLv2
 Requires at least: 6.2
@@ -42,6 +42,8 @@ require_once __DIR__ . '/includes/footprint.php';
 //   proxied-HTTPS site's clear isn't a silent no-op against the http:// key
 //   is_ssl() actually cached under. Adds GET /front-page (page_on_front lookup)
 //   so meta_update changes targeting the homepage can resolve a post id.
+// Changelog 2.17.1: WP Rocket "Delay JavaScript execution" no longer delays the SEOJuice
+//   script (rocket_delay_js_exclusions), so its fixes are on the page before any interaction.
 // Changelog 2.17.0: a customer's own alt text (including an empty alt for a decorative
 // image) replaces the existing alt, whatever its length. Advertised as `alt_customer_override`.
 // Changelog 2.16.0: main image loses loading=lazy and gets fetchpriority=high (lcp_image);
@@ -53,7 +55,7 @@ require_once __DIR__ . '/includes/footprint.php';
 // Text-anchor diffs (empty location_dom) apply only to an element whose whole text
 // equals original_text (whitespace and case ignored), else they are not applied.
 // Advertised as `text_anchor`.
-const SEOJUICE_PLUGIN_VERSION = '2.17.0';
+const SEOJUICE_PLUGIN_VERSION = '2.17.1';
 // API base defaults to production. Overridable (before the plugin loads, e.g.
 // via wp-config.php or an mu-plugin) or through the SEOJUICE_API_BASE env var,
 // so a self-hosted proxy or an e2e harness can point the plugin at a local
@@ -277,6 +279,7 @@ function seojuice_enqueue_tracking_script(): void {
     }
     
     add_filter('rocket_minify_excluded_external_js', 'seojuice_exclude_from_optimizers');
+    add_filter('rocket_delay_js_exclusions', 'seojuice_exclude_from_delay_js');
     add_filter('sgo_javascript_combine_excluded_external_paths', 'seojuice_exclude_from_optimizers');
     add_filter('litespeed_optimize_js_excludes', 'seojuice_exclude_from_optimizers');
     add_filter('wphb_minify_resource', 'seojuice_exclude_from_wphb', 10, 4);
@@ -286,6 +289,15 @@ function seojuice_enqueue_tracking_script(): void {
 
 function seojuice_exclude_from_optimizers(array $excluded): array {
     $excluded[] = 'cdn.seojuice.io';
+    return $excluded;
+}
+
+// WP Rocket "Delay JavaScript execution" runs a delayed script only after the
+// first visitor interaction, so fixes the script applies are missing from the
+// page until then. WP Rocket matches each pattern as a regex against the whole
+// script tag; the tag id covers both the CDN and the local script source.
+function seojuice_exclude_from_delay_js(array $excluded): array {
+    $excluded[] = 'seojuice-script-js';
     return $excluded;
 }
 
@@ -482,6 +494,8 @@ function seojuice_transform_html(string $html): string {
 
         if (is_array($api_data) && isset($api_data['errors']) && is_array($api_data['errors']) && in_array('disabled', $api_data['errors'], true)) {
             seojuice_cache_api_disabled($current_url);
+        } elseif (!$api_data || !seojuice_validate_api_response($api_data)) {
+            seojuice_cache_api_disabled($current_url, 300);
         }
 
         if (!$api_data || !seojuice_validate_api_response($api_data)) {
@@ -717,11 +731,11 @@ function seojuice_api_disabled_key(string $url): string {
     return 'seojuice_api_off_' . md5($url);
 }
 
-function seojuice_cache_api_disabled(string $url): void {
+function seojuice_cache_api_disabled(string $url, int $ttl = 60): void {
     $key = seojuice_api_disabled_key($url);
-    $expires = time() + 60;
-    wp_cache_set($key, $expires, 'seojuice', 60);
-    set_transient($key, $expires, 60);
+    $expires = time() + $ttl;
+    wp_cache_set($key, $expires, 'seojuice', $ttl);
+    set_transient($key, $expires, $ttl);
 }
 
 function seojuice_api_disabled_is_fresh(string $url): bool {
@@ -3942,13 +3956,6 @@ function seojuice_parse_html_fragment_with_marker(DOMDocument $dom, string $html
     return $span;
 }
 
-function seojuice_diff_beacon($id, string $reason): void {
-    wp_remote_post(
-        SEOJUICE_API_BASE . '/diffs/' . $id . '/' . $reason,
-        array('blocking' => false, 'timeout' => 1)
-    );
-}
-
 function seojuice_apply_diffs(string $html, array $api_data): string {
     $diffs = isset($api_data['diffs']) && is_array($api_data['diffs']) ? $api_data['diffs'] : array();
     if (empty($diffs)) {
@@ -3993,12 +4000,10 @@ function seojuice_apply_diffs(string $html, array $api_data): string {
 
         $xp = seojuice_css_to_xpath((string) $selector);
         if ($xp === '') {
-            seojuice_diff_beacon($id, 'missed');
             continue;
         }
         $nodes = $xpath->query($xp, $root);
         if (!$nodes || $nodes->length === 0) {
-            seojuice_diff_beacon($id, 'missed');
             continue;
         }
         $target = $nodes->item(0);
@@ -4010,7 +4015,6 @@ function seojuice_apply_diffs(string $html, array $api_data): string {
         $original = (string) ($diff['original_text'] ?? '');
         $skipDrift = ($op === 'delete' && $original === '');
         if (!$skipDrift && $original !== '' && stripos($target->textContent, $original) === false) {
-            seojuice_diff_beacon($id, 'drift');
             continue;
         }
 

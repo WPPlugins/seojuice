@@ -1281,9 +1281,20 @@ if (typeof window.SEOJuice === 'undefined' && /^https?:$/.test(window.location.p
             if ((el.getAttribute('placeholder') || '').trim()) return true;
             if ((el.labels && el.labels.length) || el.closest('label')) return true;
             const formField = el.tagName === 'SELECT' || el.tagName === 'INPUT';
-            if (!formField && (el.textContent || '').trim()) return true;
+            const inNoscript = node => {
+              for (let p = node.parentNode; p && p !== el; p = p.parentNode) {
+                if (p.nodeName === 'NOSCRIPT') return true;
+              }
+              return false;
+            };
+            if (!formField) {
+              const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                if ((n.nodeValue || '').trim() && !inNoscript(n)) return true;
+              }
+            }
             return Array.from(el.querySelectorAll('img')).some(
-              img => (img.getAttribute('alt') || '').trim()
+              img => !inNoscript(img) && (img.getAttribute('alt') || '').trim()
             );
           };
   
